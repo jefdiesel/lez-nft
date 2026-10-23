@@ -1,0 +1,23 @@
+[package]
+name = "lez_nft_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lez-nft"
+path = "src/main.rs"
+
+[dependencies]
+lez_nft_core.workspace = true
+lee_core.workspace = true
+wallet.workspace = true
+borsh.workspace = true
+
+anyhow = "1.0.98"
+clap = { version = "4.5.42", features = ["derive", "env"] }
+hex = "0.4.3"
+tokio = { version = "1.50", features = ["macros", "rt-multi-thread"] }
+risc0-binfmt = "3.0.2"
+risc0-zkos-v1compat = "=2.2.2"
+risc0-zkvm = { workspace = true, features = ["client"] }
