@@ -1,109 +1,216 @@
-//! LEZ NFT program v2: non-fungible tokens and collections on the Logos
-//! Execution Zone (v0.3).
+//! LEZ NFT program v3: non-fungible tokens, collections, LP-0001 shielded
+//! private deeds, and authority-linked tokens (for LNS names) on the Logos
+//! Execution Zone (v0.4.0 actor model).
 //!
-//! A token is a record in a PDA derived from the program and its 32-byte token
-//! id. Its owner is an `OwnerTag`, `SHA256(domain ‖ token_id ‖ account)`, so
-//! holding many tokens never links them on chain and a private holder never
-//! appears in the clear. Anyone who knows an account can still check whether it
-//! holds a given token; a wallet finds its own tokens that way.
+//! ## Token ownership and privacy
 //!
-//! A collection is a record that sells up to `supply` tokens at `price` (native
-//! token base units), or for free. The price goes to the payee: a public
-//! account, or a private one's receiving keys. A private payee is paid at a new
-//! private account under those keys each time, whose identifier the buyer picks
-//! and the program checks, so the payee's wallet finds each payment on its next
-//! private sync and nobody else learns where the money went. Its tokens are
-//! minted in order: serial `n` has the id `SHA256(domain ‖ collection_id ‖ n)`.
+//! Each token lives in a public PDA derived from the program and its 32-byte
+//! `token_id` (`lez-nft/v3/token/`). By default its owner is an unlinkable
+//! 32-byte `OwnerTag`:
+//! - Unlinked tokens: `SHA-256("lez-nft/v3/owner" || token_id || account)`
+//! - Linked tokens:   `SHA-256("logos-names/v5/owner" || linked.target || account)`
 //!
-//! A one-off token carries its own content. The content is opaque bytes (JSON
-//! by convention) or, when `sealed` is set, ciphertext only the holders of the
-//! sealed key can read. Sealing happens off chain (see the CLI); the program
-//! only stores the bytes, and lets the owner replace `sealed` on transfer so
-//! the new owner can read it too.
+//! Using the exact same `OwnerTag` formula on linked tokens keeps `NameRecord.owner`
+//! and `NftRecord.owner` byte-for-byte identical so split ownership is impossible
+//! and private holders never reveal their `AccountId` across the circuit boundary.
 //!
-//! Instructions: `CreateCollection`, `MintFromCollection`, `Mint`, `Transfer`,
-//! `Burn`.
+//! Any token holder may optionally shield a token into a private PDA
+//! (`for_private_pda(NFT_PROGRAM, SHA-256("lez-nft/v3/deed/" || token_id), npk, vpk)`)
+//! holding a `PrivateDeed` readable via `Message::ReadState` (for LP-0001
+//! zero-knowledge collection-membership proofs). While shielded, transfers and
+//! direct burns are refused until unshielded.
+//!
+//! ## Linked tokens (LNS lockstep)
+//!
+//! A token with `linked: Some(LinkedAuthority { program, target, record_actor, name_target })`
+//! moves in single-transaction atomic lockstep with its linked registry:
+//! - **Registry → NFT:** `linked.record_actor` (under `linked.program`) sends
+//!   `Message::AuthoritySync(AuthorityOp::*)` (`Mint`, `Transfer`, `Burn`,
+//!   `SetExpiry`, `Shield`, `Unshield`, `RefreshDeed`, `SetFrozen`). No callback
+//!   is sent back to the registry.
+//! - **NFT → Registry:** the holder sends `Message::Instruction(Instruction::Transfer)`
+//!   to `(signer, NFT_PROGRAM)` with `now: Some(now)` and `linked_target: Some(linked.target)`.
+//!   The token PDA checks ownership, `!shielded`, `!frozen`, and `now < record.expires`,
+//!   bounds the transaction timestamp window to `[now, now + TIME_WINDOW_MS)`, updates
+//!   `record.owner`, and sends `RegistryTransferHook` (`names_core::Message::NftTransferHook`,
+//!   tag `3`) to `(linked.record_actor, linked.program)`. No callback is sent back.
+//! - Direct `Burn`, `Shield`, and `Unshield` instructions are refused on linked tokens;
+//!   those lifecycle actions are authority-only via `AuthoritySync`.
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use lee_core::{
-    Identifier, NullifierPublicKey,
-    account::{AccountId, ProgramShardSelector},
+    NullifierPublicKey,
+    account::{AccountId, Actor, ActorState},
     encryption::ViewingPublicKey,
-    native_token::{self, NATIVE_TOKEN_PROGRAM_ID},
-    program::{AccountMeta, ChainedCall, PdaSeed, Plan, PlanInput, ProgramEvent},
+    native_token,
+    program::{PdaSeed, ProgramEvent, ReceiveInput, Response, StateReply, SyncMessage},
 };
 
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 pub const MAX_CONTENT_LEN: usize = 10 * 1024;
 pub const MAX_SEALED_LEN: usize = 8 * 1024;
 pub const MAX_SUPPLY: u32 = 1_000_000;
+/// Maximum number of linked authority programs registered in [`Config`].
+pub const MAX_AUTHORITIES: usize = 32;
 /// Bytes in a private account's viewing public key (ML-KEM-768).
-pub const VPK_LEN: usize = 1184;
+pub const VPK_LEN: usize = ViewingPublicKey::LEN;
+/// Timestamp validity window width in milliseconds (10 minutes), matching LNS.
+pub const TIME_WINDOW_MS: u64 = 10 * 60 * 1000;
 
-const TOKEN_SEED_DOMAIN: &[u8] = b"lez-nft/v2/token/";
-const COLLECTION_SEED_DOMAIN: &[u8] = b"lez-nft/v2/collection/";
-const SERIAL_DOMAIN: &[u8] = b"lez-nft/v2/serial/";
-const OWNER_TAG_DOMAIN: &[u8] = b"lez-nft/v2/owner";
-const CREATOR_TAG_DOMAIN: &[u8] = b"lez-nft/v2/creator";
+/// Discriminant of `names_core::Message::NftTransferHook` (variant index 3).
+pub const REGISTRY_NFT_TRANSFER_HOOK_TAG: u8 = 3;
+
+const TOKEN_SEED_DOMAIN: &[u8] = b"lez-nft/v3/token/";
+const COLLECTION_SEED_DOMAIN: &[u8] = b"lez-nft/v3/collection/";
+const CONFIG_SEED_DOMAIN: &[u8] = b"lez-nft/v3/config";
+const DEED_SEED_DOMAIN: &[u8] = b"lez-nft/v3/deed/";
+const SERIAL_DOMAIN: &[u8] = b"lez-nft/v3/serial/";
+const OWNER_TAG_DOMAIN: &[u8] = b"lez-nft/v3/owner";
+const CREATOR_TAG_DOMAIN: &[u8] = b"lez-nft/v3/creator";
+const LNS_OWNER_TAG_DOMAIN: &[u8] = b"logos-names/v5/owner";
+const LNS_COLLECTION_DOMAIN: &[u8] = b"logos-names/v8/collection/";
 
 pub type TokenId = [u8; 32];
 pub type CollectionId = [u8; 32];
 pub type OwnerTag = [u8; 32];
+pub type NameId = [u8; 32];
+
+// ---------------------------------------------------------------- data types
 
 /// Who a collection's sales pay.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Payee {
+    /// 0: A public account receiving native token credits.
     Public(AccountId),
-    /// A private account's receiving keys: each payment makes a new private
-    /// account under them.
+    /// 1: A private account's receiving keys. Each payment may target either
+    /// the canonical regular private account or a blinded address under `opening`.
     Private { npk: [u8; 32], vpk: Vec<u8> },
 }
 
 impl Payee {
-    /// The account a payment with `identifier` goes to: the public account, or
-    /// the private account under the keys with that identifier.
+    /// The account a payment with optional blinding `opening` goes to: the
+    /// public account, or the regular private account (blinded when `opening`
+    /// is `Some`) under the payee's keys.
     #[must_use]
-    pub fn account(&self, identifier: Option<[u8; 32]>) -> AccountId {
+    pub fn account(&self, opening: Option<[u8; 32]>) -> AccountId {
         match self {
             Self::Public(account) => *account,
             Self::Private { npk, vpk } => {
-                let identifier = identifier.expect("a private payee is paid at an identifier the buyer picks");
-                // Built through its borsh form: the key's constructor is host-only.
+                // Built through its borsh form: `ViewingPublicKey::from_bytes` is host-only.
                 let vpk: ViewingPublicKey =
-                    borsh::from_slice(&borsh::to_vec(vpk).expect("borsh infallible")).expect("a viewing key decodes");
-                AccountId::for_regular_private_account(&NullifierPublicKey(*npk), &vpk, Identifier::new(identifier))
+                    borsh::from_slice(&borsh::to_vec(vpk).expect("borsh infallible"))
+                        .expect("a viewing key decodes");
+                let account =
+                    AccountId::for_regular_private_account(&NullifierPublicKey(*npk), &vpk);
+                opening.map_or(account, |factor| account.blinded(&factor))
             }
         }
     }
 
     fn hash(&self) -> [u8; 32] {
-        sha256(&borsh::to_vec(self).expect("borsh infallible"))
+        sha256(&to_bytes(self))
     }
 }
 
-/// A minted token.
+/// Identifies the registry record tied to a linked NFT.
+///
+/// Mirrors `names_core::NameTarget` byte-for-byte in Borsh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum NameTarget {
+    /// 0: Top-level LNS name (`slot_id`).
+    TopLevel { slot_id: NameId },
+    /// 1: Permanent LNS subname (`parent_id`, `sub_id`).
+    Subname { parent_id: NameId, sub_id: NameId },
+}
+
+impl NameTarget {
+    /// The 32-byte target id hashed into `linked_owner_tag`: `slot_id` for a
+    /// top-level name, `sub_id` for a subname.
+    #[must_use]
+    pub const fn target_id(&self) -> NameId {
+        match self {
+            Self::TopLevel { slot_id } => *slot_id,
+            Self::Subname { sub_id, .. } => *sub_id,
+        }
+    }
+}
+
+/// Binding between an [`NftRecord`] and its authoritative registry record.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct LinkedAuthority {
+    /// Authoritative registry program ID (e.g. LNS `names_core`).
+    pub program: AccountId,
+    /// Target hashed into `linked_owner_tag`: `slot_id` (top-level) or `sub_id` (subname).
+    pub target: [u8; 32],
+    /// Registry record PDA (`record_address` or `subname_record_address`).
+    pub record_actor: AccountId,
+    /// Echoed back in [`RegistryTransferHook`] when transferred via `lez_nft`.
+    pub name_target: NameTarget,
+}
+
+/// One authorized external program permitted to mint linked tokens via
+/// [`AuthorityOp::Mint`].
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct AuthorizedProgram {
+    /// Program account ID allowed to send `AuthorityOp::Mint`.
+    pub program: AccountId,
+    /// If `Some(cid)`, tokens minted by this program MUST carry
+    /// `collection == Some((cid, _))`, and ordinary `CreateCollection` cannot
+    /// claim `cid` (preventing spoofed LP-0001 collection deeds).
+    pub collection_id: Option<CollectionId>,
+}
+
+/// Program-level configuration stored at [`config_address`].
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Config {
+    pub version: u8,
+    pub admin: AccountId,
+    pub authorities: Vec<AuthorizedProgram>,
+}
+
+/// A minted token stored at [`token_address`].
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct NftRecord {
     pub version: u8,
     pub token_id: TokenId,
+    /// Unified `OwnerTag`: `linked_owner_tag(&linked.target, account)` when
+    /// `linked.is_some()`, else `owner_tag(&token_id, account)`.
     pub owner: OwnerTag,
-    /// The collection it was minted from, and its serial (from 1); `None` for
-    /// a one-off.
+    /// The collection it was minted from and its serial (0 for authority-minted
+    /// deeds, 1..=supply for collection mints); `None` for a one-off.
     pub collection: Option<(CollectionId, u32)>,
-    /// The token's own content. Empty for a collection token, which shows its
-    /// collection's.
+    /// The token's own content (JSON metadata by convention, or ciphertext when
+    /// `sealed` is non-empty). Empty for ordinary collection tokens.
     pub content: Vec<u8>,
-    /// The content key, sealed to whoever may read `content`. Empty when the
-    /// content is in the clear.
+    /// The content key sealed to authorized readers; empty when unsealed.
     pub sealed: Vec<u8>,
+    /// Present when this token is coupled to an external authority (e.g. LNS).
+    pub linked: Option<LinkedAuthority>,
+    /// `true` while custody is mirrored in a private LP-0001 [`PrivateDeed`] PDA.
+    pub shielded: bool,
+    /// Expiry timestamp in ms (`u64::MAX` for non-expiring / permanent tokens).
+    /// When `now >= expires`, linked transfers are refused (frozen during/after grace).
+    pub expires: u64,
+    /// Explicit authority freeze flag (independent of `expires`).
+    pub frozen: bool,
 }
 
-/// A collection on sale.
+/// Private deed stored inside a private PDA (`deed_address`) for LP-0001
+/// zero-knowledge collection membership proofs via [`Message::ReadState`].
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct PrivateDeed {
+    pub version: u8,
+    pub collection_id: CollectionId,
+    pub token_id: TokenId,
+    pub expires: u64,
+}
+
+/// A collection on sale, stored at [`collection_address`].
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct CollectionRecord {
     pub version: u8,
     pub collection_id: CollectionId,
-    /// The creator's tag, `SHA256(domain ‖ collection_id ‖ account)`.
+    /// The creator's tag, `SHA-256(CREATOR_TAG_DOMAIN || collection_id || account)`.
     pub creator: OwnerTag,
     /// Who payments go to; `None` when the collection is free.
     pub payee: Option<Payee>,
@@ -114,10 +221,35 @@ pub struct CollectionRecord {
     pub content: Vec<u8>,
 }
 
+// ---------------------------------------------------------------- wire messages
+
+/// Top-level message envelope handled by [`handle`].
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Message {
+    /// 0: User-initiated instruction, sent as root to `(signer, NFT_PROGRAM)`.
+    Instruction(Instruction),
+    /// 1: Internal state-transition message, sent only from another actor of
+    /// `NFT_PROGRAM`.
+    Effect(Effect),
+    /// 2: Authority lifecycle call, sent to `(token_pda, NFT_PROGRAM)` by a
+    /// linked authority's `record_actor` (e.g. LNS `names_core`).
+    AuthoritySync(AuthorityOp),
+    /// 3: Read-only state query (e.g. LP-0001 gate reading `PrivateDeed` at
+    /// `deed_pda`); replies to `input.from` with [`StateReply`], returning any
+    /// lent grant.
+    ReadState,
+    /// 4: Read-only holder check against `(token_pda, NFT_PROGRAM)`: succeeds
+    /// iff the token exists, `record.owner == tag`, `!record.frozen`, and (when
+    /// `now` is `Some(t)`) `t < record.expires` with a bounded timestamp window.
+    RequireHolder { tag: OwnerTag, now: Option<u64> },
+}
+
+/// User-initiated instructions (sent wrapped in [`Message::Instruction`] to
+/// `(signer, NFT_PROGRAM)`).
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Instruction {
-    /// Opens a collection, signed by its creator.
-    /// Accounts: `[collection, creator]`.
+    /// 0: Opens a collection, signed by its creator.
+    /// Public actors to declare: `(collection_pda, NFT)`, `(config_pda, NFT)`.
     CreateCollection {
         collection_id: CollectionId,
         payee: Option<Payee>,
@@ -125,62 +257,230 @@ pub enum Instruction {
         supply: u32,
         content: Vec<u8>,
     },
-    /// Mints the collection's next token, serial `serial`, to the signer, or
-    /// to `owner` if given. `price` and `payee` must match the collection.
-    /// Accounts: free, `[collection, token, minter]`; paid, `[collection,
-    /// token, payer, paid]` with the native token's shard selected on the
-    /// last two, and the payer is the minter. `paid` is the public payee, or
-    /// for a private payee the new account at `payee_identifier`.
+    /// 1: Mints the collection's next token, serial `serial`, to the signer or
+    /// `owner`. If `price > 0`, the transaction must also authorize
+    /// `(signer, NATIVE_TOKEN_PROGRAM_ID)` so the root can transfer `price` to
+    /// `payee.account(payee_opening)`.
     MintFromCollection {
         collection_id: CollectionId,
         serial: u32,
         price: u128,
         payee: Option<Payee>,
-        payee_identifier: Option<[u8; 32]>,
+        payee_opening: Option<[u8; 32]>,
         owner: Option<OwnerTag>,
     },
-    /// Mints a one-off token to the signer, or to `owner` if given.
-    /// Accounts: `[token, minter]`.
+    /// 2: Mints a one-off unlinked token to the signer or `owner`.
     Mint {
         token_id: TokenId,
         owner: Option<OwnerTag>,
         content: Vec<u8>,
         sealed: Vec<u8>,
     },
-    /// Gives a token to a new owner. `sealed`, if given, replaces the sealed
-    /// content key, so the new owner can read sealed content.
-    /// Accounts: `[token, owner]`.
+    /// 3: Transfers a token to `new_owner`.
+    /// - For unlinked tokens: `linked_target` MUST be `None`. `sealed`, if
+    ///   `Some`, replaces the sealed content key.
+    /// - For linked tokens: `linked_target` MUST be `Some(linked.target)` (so a
+    ///   private signer can compute `linked_owner_tag` inside the proof without
+    ///   revealing its `AccountId`), `now` MUST be `Some(t)` with
+    ///   `t < record.expires`, and `(token_pda, NFT)` synchronously notifies
+    ///   `(linked.record_actor, linked.program)` with [`RegistryTransferHook`].
+    /// Refused if `shielded` or `frozen`.
     Transfer {
         token_id: TokenId,
         new_owner: OwnerTag,
         sealed: Option<Vec<u8>>,
+        now: Option<u64>,
+        linked_target: Option<[u8; 32]>,
     },
-    /// Destroys a token. Accounts: `[token, owner]`.
+    /// 4: Destroys an unlinked, unshielded, unfrozen token.
+    /// Refused on linked tokens (must be burned via `AuthorityOp::Burn`).
     Burn { token_id: TokenId },
+    /// 5: Shields an unlinked token into the holder's private LP-0001 deed PDA
+    /// `deed_account = deed_address(NFT, token_id, npk, vpk)`.
+    /// Refused on linked tokens (must go through `AuthorityOp::Shield`).
+    Shield {
+        token_id: TokenId,
+        deed_account: AccountId,
+    },
+    /// 6: Unshields an unlinked token, clearing `deed_account` and unlocking
+    /// transfer/burn.
+    /// Refused on linked tokens (must go through `AuthorityOp::Unshield`).
+    Unshield {
+        token_id: TokenId,
+        deed_account: AccountId,
+    },
+    /// 7: Initializes or updates [`Config`] at `config_address(NFT)`.
+    /// On first call, `signer` must equal `admin`. Subsequent calls require
+    /// `signer == existing.admin`.
+    Configure {
+        admin: AccountId,
+        authorities: Vec<AuthorizedProgram>,
+    },
 }
 
+/// Authority-only operations sent wrapped in [`Message::AuthoritySync`] to
+/// `(token_pda, NFT_PROGRAM)` by `linked.record_actor` under `linked.program`.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum AuthorityOp {
+    /// 0: Mints a linked token. Verified against [`Config`] at `config_address(NFT)`
+    /// (callers must declare `(config_address(NFT), NFT)`).
+    Mint {
+        token_id: TokenId,
+        owner: OwnerTag,
+        linked: LinkedAuthority,
+        collection: Option<(CollectionId, u32)>,
+        content: Vec<u8>,
+        expires: u64,
+    },
+    /// 1: Mirrors a registry-initiated transfer/sale onto `NftRecord`.
+    /// Refused if `shielded` or `frozen`. Clears `sealed`. No callback.
+    Transfer {
+        token_id: TokenId,
+        new_owner: OwnerTag,
+    },
+    /// 2: Burns a linked token (on Release, Claim overwrite, or re-registration
+    /// after lapse). Allowed even if `frozen` or `shielded` so lapsed names
+    /// always burn cleanly (stale `PrivateDeed` expires naturally at `deed.expires`).
+    Burn { token_id: TokenId },
+    /// 3: Mirrors a renewal / expiry change from the registry.
+    /// Allowed while `shielded` (holder may optionally call `RefreshDeed` later).
+    SetExpiry { token_id: TokenId, expires: u64 },
+    /// 4: Mirrors `registry::ShieldDeed`: flips `shielded = true`, syncs `expires`,
+    /// and writes [`PrivateDeed`] to private PDA `deed_account` via `private_seed_grant`.
+    /// Passing `deed_account` (rather than raw `npk`/`vpk`) avoids publishing the
+    /// holder's viewing/nullifier public keys across the public boundary.
+    Shield {
+        token_id: TokenId,
+        deed_account: AccountId,
+        expires: u64,
+    },
+    /// 5: Mirrors `registry::UnshieldDeed`: flips `shielded = false` and clears
+    /// `PrivateDeed` in private PDA `deed_account`.
+    Unshield {
+        token_id: TokenId,
+        deed_account: AccountId,
+    },
+    /// 6: Mirrors `registry::RefreshShieldedDeed`: updates `record.expires` and
+    /// `PrivateDeed.expires` in `deed_account` while `shielded == true`.
+    RefreshDeed {
+        token_id: TokenId,
+        deed_account: AccountId,
+        expires: u64,
+    },
+    /// 7: Explicitly freezes or unfreezes a linked token without changing `expires`.
+    SetFrozen { token_id: TokenId, frozen: bool },
+}
+
+/// Internal actor-to-actor effects (sent only by `NFT_PROGRAM` to its own PDAs).
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Effect {
-    /// Writes a new collection; refused if the account is occupied.
+    /// 0: Writes a new collection; refused if the account is occupied.
     CreateCollection(CollectionRecord),
-    /// Counts one more token sold; refused unless it is the next serial, the
-    /// collection is not sold out, and the price and payee (by hash) match.
+    /// 1: Counts one more token sold; refused unless next serial, not sold out,
+    /// and price + payee hash match.
     Sell {
+        collection_id: CollectionId,
         serial: u32,
         price: u128,
         payee: Option<[u8; 32]>,
     },
-    /// Writes a new token; refused if the account is occupied.
+    /// 2: Writes a new unlinked token; refused if occupied.
     Mint(NftRecord),
-    /// Replaces the owner; refused unless `signer` owns it.
+    /// 3: Transfers a token; verifies owner, `!shielded`, `!frozen`, and if
+    /// linked verifies `linked_target`, `now < expires`, bounds timestamp window,
+    /// and emits [`RegistryTransferHook`].
     Transfer {
+        token_id: TokenId,
         signer: OwnerTag,
+        linked_target: Option<[u8; 32]>,
         new_owner: OwnerTag,
         sealed: Option<Vec<u8>>,
+        now: Option<u64>,
     },
-    /// Empties the account; refused unless `signer` owns it.
-    Burn { signer: OwnerTag },
+    /// 4: Empties an unlinked, unshielded, unfrozen token.
+    Burn {
+        token_id: TokenId,
+        signer: OwnerTag,
+    },
+    /// 5: Shields an unlinked token and writes its private deed PDA.
+    Shield {
+        token_id: TokenId,
+        signer: OwnerTag,
+        deed_account: AccountId,
+    },
+    /// 6: Unshields an unlinked token and clears its private deed PDA.
+    Unshield {
+        token_id: TokenId,
+        signer: OwnerTag,
+        deed_account: AccountId,
+    },
+    /// 7: Writes a fresh [`PrivateDeed`] into a seeded private PDA (`deed_pda`).
+    WriteDeed(PrivateDeed),
+    /// 8: Updates an existing [`PrivateDeed`] in `deed_pda`.
+    UpdateDeed(PrivateDeed),
+    /// 9: Clears an existing [`PrivateDeed`] in `deed_pda`.
+    ClearDeed { token_id: TokenId },
+    /// 10: Initializes or updates [`Config`] at `config_address(NFT)`.
+    Configure {
+        caller: AccountId,
+        admin: AccountId,
+        authorities: Vec<AuthorizedProgram>,
+    },
+    /// 11: Asserts `program` is registered in [`Config`] and `collection_id`
+    /// matches any pinned collection for that authority.
+    RequireAuthority {
+        program: AccountId,
+        collection_id: Option<CollectionId>,
+    },
+    /// 12: Asserts `collection_id` is not reserved by any authority in [`Config`].
+    RequireCollectionUnreserved { collection_id: CollectionId },
 }
+
+/// Wire payload matching `names_core::Message::NftTransferHook` (enum variant `3`).
+///
+/// Serializes as:
+/// `0x03 || target (NameTarget) || token_id ([u8; 32]) || expected_old_owner ([u8; 32]) || new_owner ([u8; 32]) || now (u64 LE)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryTransferHook {
+    pub target: NameTarget,
+    pub token_id: TokenId,
+    pub expected_old_owner: OwnerTag,
+    pub new_owner: OwnerTag,
+    pub now: u64,
+}
+
+impl BorshSerialize for RegistryTransferHook {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        REGISTRY_NFT_TRANSFER_HOOK_TAG.serialize(writer)?;
+        self.target.serialize(writer)?;
+        self.token_id.serialize(writer)?;
+        self.expected_old_owner.serialize(writer)?;
+        self.new_owner.serialize(writer)?;
+        self.now.serialize(writer)?;
+        Ok(())
+    }
+}
+
+impl BorshDeserialize for RegistryTransferHook {
+    fn deserialize_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let tag = u8::deserialize_reader(reader)?;
+        if tag != REGISTRY_NFT_TRANSFER_HOOK_TAG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("expected NftTransferHook tag {REGISTRY_NFT_TRANSFER_HOOK_TAG}, got {tag}"),
+            ));
+        }
+        Ok(Self {
+            target: NameTarget::deserialize_reader(reader)?,
+            token_id: TokenId::deserialize_reader(reader)?,
+            expected_old_owner: OwnerTag::deserialize_reader(reader)?,
+            new_owner: OwnerTag::deserialize_reader(reader)?,
+            now: u64::deserialize_reader(reader)?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------- events
 
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct CollectionCreated {
@@ -198,6 +498,28 @@ pub struct Transferred {
 pub struct Burned {
     pub token_id: TokenId,
 }
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Shielded {
+    pub token_id: TokenId,
+}
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Unshielded {
+    pub token_id: TokenId,
+}
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ExpiryUpdated {
+    pub token_id: TokenId,
+    pub expires: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct FrozenUpdated {
+    pub token_id: TokenId,
+    pub frozen: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Configured {
+    pub admin: AccountId,
+}
 
 impl CollectionCreated {
     pub const SELECTOR_NAME: &str = "lez_nft::CollectionCreated";
@@ -211,6 +533,23 @@ impl Transferred {
 impl Burned {
     pub const SELECTOR_NAME: &str = "lez_nft::Burned";
 }
+impl Shielded {
+    pub const SELECTOR_NAME: &str = "lez_nft::Shielded";
+}
+impl Unshielded {
+    pub const SELECTOR_NAME: &str = "lez_nft::Unshielded";
+}
+impl ExpiryUpdated {
+    pub const SELECTOR_NAME: &str = "lez_nft::ExpiryUpdated";
+}
+impl FrozenUpdated {
+    pub const SELECTOR_NAME: &str = "lez_nft::FrozenUpdated";
+}
+impl Configured {
+    pub const SELECTOR_NAME: &str = "lez_nft::Configured";
+}
+
+// ---------------------------------------------------------------- hashing & PDAs
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     use risc0_zkvm::sha::{Impl, Sha256 as _};
@@ -224,6 +563,11 @@ fn hash_parts(parts: &[&[u8]]) -> [u8; 32] {
     sha256(&parts.concat())
 }
 
+fn to_bytes<T: BorshSerialize>(value: &T) -> Vec<u8> {
+    borsh::to_vec(value).expect("borsh serialization is infallible")
+}
+
+#[must_use]
 pub fn event_selector(selector_name: &str) -> [u8; 8] {
     sha256(selector_name.as_bytes())[..8]
         .try_into()
@@ -233,23 +577,62 @@ pub fn event_selector(selector_name: &str) -> [u8; 8] {
 fn event<E: BorshSerialize>(selector_name: &str, data: &E) -> ProgramEvent {
     ProgramEvent {
         selector: event_selector(selector_name),
-        data: borsh::to_vec(data).expect("borsh infallible"),
+        data: to_bytes(data),
     }
+}
+
+/// The PDA seed for a public token record.
+#[must_use]
+pub fn token_seed(token_id: &TokenId) -> PdaSeed {
+    PdaSeed::new(hash_parts(&[TOKEN_SEED_DOMAIN, token_id]))
 }
 
 /// The on-chain account that stores the record for `token_id` under `program`.
 #[must_use]
 pub fn token_address(program: &AccountId, token_id: &TokenId) -> AccountId {
-    AccountId::for_public_pda(program, &PdaSeed::new(hash_parts(&[TOKEN_SEED_DOMAIN, token_id])))
+    AccountId::for_public_pda(program, &token_seed(token_id))
+}
+
+/// The PDA seed for a collection record.
+#[must_use]
+pub fn collection_seed(collection_id: &CollectionId) -> PdaSeed {
+    PdaSeed::new(hash_parts(&[COLLECTION_SEED_DOMAIN, collection_id]))
 }
 
 /// The on-chain account that stores `collection_id` under `program`.
 #[must_use]
 pub fn collection_address(program: &AccountId, collection_id: &CollectionId) -> AccountId {
-    AccountId::for_public_pda(
-        program,
-        &PdaSeed::new(hash_parts(&[COLLECTION_SEED_DOMAIN, collection_id])),
-    )
+    AccountId::for_public_pda(program, &collection_seed(collection_id))
+}
+
+/// The PDA seed for [`Config`].
+#[must_use]
+pub fn config_seed() -> PdaSeed {
+    PdaSeed::new(sha256(CONFIG_SEED_DOMAIN))
+}
+
+/// The on-chain account that stores [`Config`] under `program`.
+#[must_use]
+pub fn config_address(program: &AccountId) -> AccountId {
+    AccountId::for_public_pda(program, &config_seed())
+}
+
+/// The PDA seed for a shielded LP-0001 [`PrivateDeed`].
+#[must_use]
+pub fn deed_seed(token_id: &TokenId) -> PdaSeed {
+    PdaSeed::new(hash_parts(&[DEED_SEED_DOMAIN, token_id]))
+}
+
+/// The private PDA storing [`PrivateDeed`] for `token_id` under `program` and
+/// the holder's `(npk, vpk)`.
+#[must_use]
+pub fn deed_address(
+    program: &AccountId,
+    token_id: &TokenId,
+    npk: &NullifierPublicKey,
+    vpk: &ViewingPublicKey,
+) -> AccountId {
+    AccountId::for_private_pda(program, &deed_seed(token_id), npk, vpk)
 }
 
 /// The token id of serial `serial` (from 1) in `collection_id`.
@@ -258,11 +641,33 @@ pub fn serial_token_id(collection_id: &CollectionId, serial: u32) -> TokenId {
     hash_parts(&[SERIAL_DOMAIN, collection_id, &serial.to_le_bytes()])
 }
 
-/// The tag that binds `account` to `token_id` without revealing either from
-/// the tag alone.
+/// Conventional LNS collection id derived from a registry program id.
+#[must_use]
+pub fn lns_collection_id(registry_program: &AccountId) -> CollectionId {
+    hash_parts(&[LNS_COLLECTION_DOMAIN, registry_program.value()])
+}
+
+/// Owner tag for an ordinary (unlinked) token:
+/// `SHA-256("lez-nft/v3/owner" || token_id || account)`.
 #[must_use]
 pub fn owner_tag(token_id: &TokenId, account: &AccountId) -> OwnerTag {
     hash_parts(&[OWNER_TAG_DOMAIN, token_id, account.value()])
+}
+
+/// Unified owner tag for a linked LNS token:
+/// `SHA-256("logos-names/v5/owner" || target || account)`.
+#[must_use]
+pub fn linked_owner_tag(target: &[u8; 32], account: &AccountId) -> OwnerTag {
+    hash_parts(&[LNS_OWNER_TAG_DOMAIN, target, account.value()])
+}
+
+/// Owner tag for `record` (uses [`linked_owner_tag`] when linked, else [`owner_tag`]).
+#[must_use]
+pub fn record_owner_tag(record: &NftRecord, account: &AccountId) -> OwnerTag {
+    match &record.linked {
+        Some(linked) => linked_owner_tag(&linked.target, account),
+        None => owner_tag(&record.token_id, account),
+    }
 }
 
 /// The tag that binds `account` to the collection it created.
@@ -271,28 +676,68 @@ pub fn creator_tag(collection_id: &CollectionId, account: &AccountId) -> OwnerTa
     hash_parts(&[CREATOR_TAG_DOMAIN, collection_id, account.value()])
 }
 
-fn require_signer(account: &AccountMeta) {
-    assert!(account.is_authorized, "the account must sign");
-}
-
-fn require_address(account: &AccountMeta, expected: AccountId, what: &str) {
-    assert!(account.account_id == expected, "the {what} account does not match its id");
-}
+// ---------------------------------------------------------------- handler
 
 fn check_content(content: &[u8], sealed: &[u8]) {
-    assert!(content.len() <= MAX_CONTENT_LEN, "content exceeds {MAX_CONTENT_LEN} bytes");
-    assert!(sealed.len() <= MAX_SEALED_LEN, "sealed key exceeds {MAX_SEALED_LEN} bytes");
+    assert!(
+        content.len() <= MAX_CONTENT_LEN,
+        "content exceeds {MAX_CONTENT_LEN} bytes"
+    );
+    assert!(
+        sealed.len() <= MAX_SEALED_LEN,
+        "sealed key exceeds {MAX_SEALED_LEN} bytes"
+    );
 }
 
+fn bounded_window(response: Response, now: u64) -> Response {
+    let end = now
+        .checked_add(TIME_WINDOW_MS)
+        .expect("timestamp window overflows u64");
+    response
+        .try_timestamp_window(now..end)
+        .expect("non-empty timestamp window")
+}
+
+fn effect_msg(account: AccountId, program: AccountId, seed: PdaSeed, effect: &Effect) -> SyncMessage {
+    SyncMessage::new(Actor::new(account, program), &Message::Effect(effect.clone()))
+        .with_pda_seeds([seed])
+}
+
+/// Main LEZ v0.4.0 actor handler.
 #[must_use]
-pub fn plan(input: &PlanInput, instruction: Instruction) -> Plan {
-    let mut plan = Plan::new(input);
-    let program = &input.self_account_id;
+pub fn handle(input: &ReceiveInput, message: Message) -> Response {
+    match message {
+        Message::Instruction(instruction) => handle_instruction(input, instruction),
+        Message::Effect(effect) => handle_effect(input, effect),
+        Message::AuthoritySync(op) => handle_authority_sync(input, op),
+        Message::ReadState => handle_read_state(input),
+        Message::RequireHolder { tag, now } => handle_require_holder(input, tag, now),
+    }
+}
+
+fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Response {
+    assert!(
+        input.from.is_none(),
+        "instructions must be top-level transactions"
+    );
+    assert!(input.is_authorized(), "the account must sign");
+
+    let signer = input.receiver.account_id;
+    let program = input.receiver.program_account_id;
 
     match instruction {
-        Instruction::CreateCollection { collection_id, payee, price, supply, content } => {
+        Instruction::CreateCollection {
+            collection_id,
+            payee,
+            price,
+            supply,
+            content,
+        } => {
             check_content(&content, &[]);
-            assert!((1..=MAX_SUPPLY).contains(&supply), "supply must be 1 to {MAX_SUPPLY}");
+            assert!(
+                (1..=MAX_SUPPLY).contains(&supply),
+                "supply must be 1 to {MAX_SUPPLY}"
+            );
             assert!(
                 (price == 0) == payee.is_none(),
                 "a priced collection needs a payee, and a free one none"
@@ -300,147 +745,262 @@ pub fn plan(input: &PlanInput, instruction: Instruction) -> Plan {
             if let Some(Payee::Private { vpk, .. }) = &payee {
                 assert!(vpk.len() == VPK_LEN, "a viewing key is {VPK_LEN} bytes");
             }
-            let [collection, creator]: &[AccountMeta; 2] = input
-                .accounts
-                .as_slice()
-                .try_into()
-                .expect("expected 2 accounts: [collection, creator]");
-            require_address(collection, collection_address(program, &collection_id), "collection");
-            require_signer(creator);
-            plan.event(event(CollectionCreated::SELECTOR_NAME, &CollectionCreated { collection_id }));
-            plan.effect(
-                collection,
-                &Effect::CreateCollection(CollectionRecord {
-                    version: VERSION,
-                    collection_id,
-                    creator: creator_tag(&collection_id, &creator.account_id),
-                    payee,
-                    price,
-                    supply,
-                    minted: 0,
-                    content,
-                }),
-            );
-        }
-        Instruction::MintFromCollection { collection_id, serial, price, payee, payee_identifier, owner } => {
-            let (collection, token, minter) = match (input.accounts.as_slice(), price) {
-                ([collection, token, minter], 0) => (collection, token, minter),
-                ([collection, token, payer, to], 1..) => {
-                    assert!(
-                        payer.program_account_id == NATIVE_TOKEN_PROGRAM_ID
-                            && to.program_account_id == NATIVE_TOKEN_PROGRAM_ID,
-                        "the payer and payee accounts must select the native token's shard"
-                    );
-                    let payee = payee.as_ref().expect("a paid mint names the payee");
-                    assert!(to.account_id == payee.account(payee_identifier), "the payee account does not match");
-                    plan.call(ChainedCall::new(
-                        NATIVE_TOKEN_PROGRAM_ID,
-                        vec![
-                            ProgramShardSelector::native_balance(payer.account_id),
-                            ProgramShardSelector::native_balance(to.account_id),
-                        ],
-                        &native_token::Instruction::Transfer { amount: price },
-                    ));
-                    (collection, token, payer)
-                }
-                _ => panic!(
-                    "expected [collection, token, minter] for a free mint, [collection, token, payer, payee] for a paid one"
-                ),
+            let record = CollectionRecord {
+                version: VERSION,
+                collection_id,
+                creator: creator_tag(&collection_id, &signer),
+                payee,
+                price,
+                supply,
+                minted: 0,
+                content,
             };
-            require_address(collection, collection_address(program, &collection_id), "collection");
+            Response::keep_state()
+                .send(effect_msg(
+                    config_address(&program),
+                    program,
+                    config_seed(),
+                    &Effect::RequireCollectionUnreserved { collection_id },
+                ))
+                .send(effect_msg(
+                    collection_address(&program, &collection_id),
+                    program,
+                    collection_seed(&collection_id),
+                    &Effect::CreateCollection(record),
+                ))
+        }
+        Instruction::MintFromCollection {
+            collection_id,
+            serial,
+            price,
+            payee,
+            payee_opening,
+            owner,
+        } => {
+            let mut resp = Response::keep_state();
+            if price > 0 {
+                let payee_ref = payee.as_ref().expect("a paid mint names the payee");
+                if let Payee::Private { vpk, .. } = payee_ref {
+                    assert!(vpk.len() == VPK_LEN, "a viewing key is {VPK_LEN} bytes");
+                }
+                let to = payee_ref.account(payee_opening);
+                let payer_balance = Actor::native_balance(signer);
+                assert!(
+                    input.grants.contains(&payer_balance),
+                    "payer must authorize native balance transfer"
+                );
+                resp = resp.send(
+                    SyncMessage::new(
+                        payer_balance,
+                        &native_token::Message::Transfer { to, amount: price },
+                    )
+                    .with_lent_grant(input),
+                );
+            }
             let token_id = serial_token_id(&collection_id, serial);
-            require_address(token, token_address(program, &token_id), "token");
-            require_signer(minter);
-            plan.event(event(Minted::SELECTOR_NAME, &Minted { token_id }));
-            plan.effect(collection, &Effect::Sell { serial, price, payee: payee.as_ref().map(Payee::hash) });
-            plan.effect(
-                token,
-                &Effect::Mint(NftRecord {
-                    version: VERSION,
-                    token_id,
-                    owner: owner.unwrap_or_else(|| owner_tag(&token_id, &minter.account_id)),
-                    collection: Some((collection_id, serial)),
-                    content: Vec::new(),
-                    sealed: Vec::new(),
-                }),
-            );
+            let record = NftRecord {
+                version: VERSION,
+                token_id,
+                owner: owner.unwrap_or_else(|| owner_tag(&token_id, &signer)),
+                collection: Some((collection_id, serial)),
+                content: Vec::new(),
+                sealed: Vec::new(),
+                linked: None,
+                shielded: false,
+                expires: u64::MAX,
+                frozen: false,
+            };
+            resp.send(effect_msg(
+                collection_address(&program, &collection_id),
+                program,
+                collection_seed(&collection_id),
+                &Effect::Sell {
+                    collection_id,
+                    serial,
+                    price,
+                    payee: payee.as_ref().map(Payee::hash),
+                },
+            ))
+            .send(effect_msg(
+                token_address(&program, &token_id),
+                program,
+                token_seed(&token_id),
+                &Effect::Mint(record),
+            ))
         }
-        Instruction::Mint { token_id, owner, content, sealed } => {
+        Instruction::Mint {
+            token_id,
+            owner,
+            content,
+            sealed,
+        } => {
             check_content(&content, &sealed);
-            let [token, minter]: &[AccountMeta; 2] =
-                input.accounts.as_slice().try_into().expect("expected 2 accounts: [token, minter]");
-            require_address(token, token_address(program, &token_id), "token");
-            require_signer(minter);
-            plan.event(event(Minted::SELECTOR_NAME, &Minted { token_id }));
-            plan.effect(
-                token,
-                &Effect::Mint(NftRecord {
-                    version: VERSION,
-                    token_id,
-                    owner: owner.unwrap_or_else(|| owner_tag(&token_id, &minter.account_id)),
-                    collection: None,
-                    content,
-                    sealed,
-                }),
-            );
+            let record = NftRecord {
+                version: VERSION,
+                token_id,
+                owner: owner.unwrap_or_else(|| owner_tag(&token_id, &signer)),
+                collection: None,
+                content,
+                sealed,
+                linked: None,
+                shielded: false,
+                expires: u64::MAX,
+                frozen: false,
+            };
+            Response::keep_state().send(effect_msg(
+                token_address(&program, &token_id),
+                program,
+                token_seed(&token_id),
+                &Effect::Mint(record),
+            ))
         }
-        Instruction::Transfer { token_id, new_owner, sealed } => {
+        Instruction::Transfer {
+            token_id,
+            new_owner,
+            sealed,
+            now,
+            linked_target,
+        } => {
             if let Some(sealed) = &sealed {
                 check_content(&[], sealed);
             }
-            let [token, owner]: &[AccountMeta; 2] =
-                input.accounts.as_slice().try_into().expect("expected 2 accounts: [token, owner]");
-            require_address(token, token_address(program, &token_id), "token");
-            require_signer(owner);
-            plan.event(event(Transferred::SELECTOR_NAME, &Transferred { token_id }));
-            plan.effect(
-                token,
+            let signer_tag = match &linked_target {
+                Some(target) => linked_owner_tag(target, &signer),
+                None => owner_tag(&token_id, &signer),
+            };
+            Response::keep_state().send(effect_msg(
+                token_address(&program, &token_id),
+                program,
+                token_seed(&token_id),
                 &Effect::Transfer {
-                    signer: owner_tag(&token_id, &owner.account_id),
+                    token_id,
+                    signer: signer_tag,
+                    linked_target,
                     new_owner,
                     sealed,
+                    now,
                 },
-            );
+            ))
         }
-        Instruction::Burn { token_id } => {
-            let [token, owner]: &[AccountMeta; 2] =
-                input.accounts.as_slice().try_into().expect("expected 2 accounts: [token, owner]");
-            require_address(token, token_address(program, &token_id), "token");
-            require_signer(owner);
-            plan.event(event(Burned::SELECTOR_NAME, &Burned { token_id }));
-            plan.effect(
-                token,
-                &Effect::Burn {
-                    signer: owner_tag(&token_id, &owner.account_id),
-                },
-            );
-        }
+        Instruction::Burn { token_id } => Response::keep_state().send(effect_msg(
+            token_address(&program, &token_id),
+            program,
+            token_seed(&token_id),
+            &Effect::Burn {
+                token_id,
+                signer: owner_tag(&token_id, &signer),
+            },
+        )),
+        Instruction::Shield {
+            token_id,
+            deed_account,
+        } => Response::keep_state().send(effect_msg(
+            token_address(&program, &token_id),
+            program,
+            token_seed(&token_id),
+            &Effect::Shield {
+                token_id,
+                signer: owner_tag(&token_id, &signer),
+                deed_account,
+            },
+        )),
+        Instruction::Unshield {
+            token_id,
+            deed_account,
+        } => Response::keep_state().send(effect_msg(
+            token_address(&program, &token_id),
+            program,
+            token_seed(&token_id),
+            &Effect::Unshield {
+                token_id,
+                signer: owner_tag(&token_id, &signer),
+                deed_account,
+            },
+        )),
+        Instruction::Configure { admin, authorities } => Response::keep_state().send(effect_msg(
+            config_address(&program),
+            program,
+            config_seed(),
+            &Effect::Configure {
+                caller: signer,
+                admin,
+                authorities,
+            },
+        )),
     }
-    plan
 }
 
-fn load_owned(pre_data: &[u8], signer: &OwnerTag) -> NftRecord {
+fn load_record(pre_data: &[u8]) -> NftRecord {
     assert!(!pre_data.is_empty(), "token does not exist");
-    let record: NftRecord = borsh::from_slice(pre_data).expect("a token account holds a valid record");
-    assert!(record.owner == *signer, "signer does not own this token");
-    record
+    borsh::from_slice(pre_data).expect("a token account holds a valid record")
 }
 
-fn encode<T: BorshSerialize>(value: &T) -> Option<Vec<u8>> {
-    Some(borsh::to_vec(value).expect("borsh infallible"))
+fn load_linked(input: &ReceiveInput, token_id: &TokenId) -> (NftRecord, LinkedAuthority) {
+    let program = input.receiver.program_account_id;
+    assert_eq!(
+        input.receiver.account_id,
+        token_address(&program, token_id),
+        "the token account does not match its id"
+    );
+    let record = load_record(&input.pre_state);
+    assert_eq!(record.token_id, *token_id, "token id mismatch");
+    let linked = record
+        .linked
+        .clone()
+        .expect("token has no linked authority");
+    assert_eq!(
+        input.from,
+        Some(Actor::new(linked.record_actor, linked.program)),
+        "sender is not the token's linked authority"
+    );
+    (record, linked)
 }
 
-#[must_use]
-pub fn apply(effect: Effect, pre_data: &[u8]) -> Option<Vec<u8>> {
+fn require_private_deed_target(program: AccountId, token_id: &TokenId, deed_account: AccountId) -> PdaSeed {
+    let seed = deed_seed(token_id);
+    assert_ne!(
+        deed_account,
+        AccountId::for_public_pda(&program, &seed),
+        "deed must be a private PDA"
+    );
+    seed
+}
+
+fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
+    assert!(
+        input.from_own_program(),
+        "effects may only be sent by this program"
+    );
+    let program = input.receiver.program_account_id;
+    let pre_data: &[u8] = &input.pre_state;
+
     match effect {
         Effect::CreateCollection(record) => {
+            assert_eq!(
+                input.receiver.account_id,
+                collection_address(&program, &record.collection_id),
+                "the collection account does not match its id"
+            );
             assert!(pre_data.is_empty(), "collection id already taken");
-            encode(&record)
+            let collection_id = record.collection_id;
+            Response::set_state(to_bytes(&record))
+                .event(event(CollectionCreated::SELECTOR_NAME, &CollectionCreated { collection_id }))
         }
-        Effect::Sell { serial, price, payee } => {
+        Effect::Sell {
+            collection_id,
+            serial,
+            price,
+            payee,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                collection_address(&program, &collection_id),
+                "the collection account does not match its id"
+            );
             assert!(!pre_data.is_empty(), "collection does not exist");
             let mut record: CollectionRecord =
                 borsh::from_slice(pre_data).expect("a collection account holds a valid record");
+            assert_eq!(record.collection_id, collection_id, "collection id mismatch");
             assert!(record.minted < record.supply, "collection is sold out");
             assert!(
                 serial == record.minted + 1,
@@ -452,103 +1012,805 @@ pub fn apply(effect: Effect, pre_data: &[u8]) -> Option<Vec<u8>> {
                 "price or payee does not match the collection"
             );
             record.minted = serial;
-            encode(&record)
+            Response::set_state(to_bytes(&record))
         }
         Effect::Mint(record) => {
+            assert_eq!(
+                input.receiver.account_id,
+                token_address(&program, &record.token_id),
+                "the token account does not match its id"
+            );
             assert!(pre_data.is_empty(), "token id already minted");
-            encode(&record)
+            let token_id = record.token_id;
+            Response::set_state(to_bytes(&record))
+                .event(event(Minted::SELECTOR_NAME, &Minted { token_id }))
         }
-        Effect::Transfer { signer, new_owner, sealed } => {
-            let mut record = load_owned(pre_data, &signer);
-            record.owner = new_owner;
-            if let Some(sealed) = sealed {
-                record.sealed = sealed;
+        Effect::Transfer {
+            token_id,
+            signer,
+            linked_target,
+            new_owner,
+            sealed,
+            now,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                token_address(&program, &token_id),
+                "the token account does not match its id"
+            );
+            let mut record = load_record(pre_data);
+            assert_eq!(record.token_id, token_id, "token id mismatch");
+            assert!(!record.shielded, "token is shielded; unshield before transfer");
+            assert!(!record.frozen, "token is frozen");
+
+            if let Some(linked) = record.linked.clone() {
+                assert_eq!(
+                    linked_target,
+                    Some(linked.target),
+                    "linked token transfer must use linked target"
+                );
+                assert_eq!(record.owner, signer, "signer does not own this token");
+                let now = now.expect("linked token transfer requires `now` timestamp");
+                assert!(
+                    now < record.expires,
+                    "linked token has expired; renew before transfer"
+                );
+                let old_owner = record.owner;
+                record.owner = new_owner;
+                record.sealed = sealed.unwrap_or_default();
+                let hook = RegistryTransferHook {
+                    target: linked.name_target,
+                    token_id,
+                    expected_old_owner: old_owner,
+                    new_owner,
+                    now,
+                };
+                let resp = Response::set_state(to_bytes(&record))
+                    .event(event(Transferred::SELECTOR_NAME, &Transferred { token_id }))
+                    .send_sync(Actor::new(linked.record_actor, linked.program), &hook);
+                bounded_window(resp, now)
+            } else {
+                assert!(
+                    linked_target.is_none(),
+                    "unlinked token must not pass linked_target"
+                );
+                assert_eq!(record.owner, signer, "signer does not own this token");
+                if record.expires != u64::MAX {
+                    let now = now.expect("expiring token transfer requires `now` timestamp");
+                    assert!(now < record.expires, "token has expired");
+                    record.owner = new_owner;
+                    if let Some(sealed) = sealed {
+                        record.sealed = sealed;
+                    }
+                    let resp = Response::set_state(to_bytes(&record))
+                        .event(event(Transferred::SELECTOR_NAME, &Transferred { token_id }));
+                    bounded_window(resp, now)
+                } else {
+                    record.owner = new_owner;
+                    if let Some(sealed) = sealed {
+                        record.sealed = sealed;
+                    }
+                    Response::set_state(to_bytes(&record))
+                        .event(event(Transferred::SELECTOR_NAME, &Transferred { token_id }))
+                }
             }
-            encode(&record)
         }
-        Effect::Burn { signer } => {
-            load_owned(pre_data, &signer);
-            Some(Vec::new())
+        Effect::Burn { token_id, signer } => {
+            assert_eq!(
+                input.receiver.account_id,
+                token_address(&program, &token_id),
+                "the token account does not match its id"
+            );
+            let record = load_record(pre_data);
+            assert_eq!(record.token_id, token_id, "token id mismatch");
+            assert!(
+                record.linked.is_none(),
+                "linked token can only be burned by its linked authority"
+            );
+            assert_eq!(record.owner, signer, "signer does not own this token");
+            assert!(!record.shielded, "token is shielded; unshield before burn");
+            assert!(!record.frozen, "token is frozen");
+            Response::set_state(ActorState::empty())
+                .event(event(Burned::SELECTOR_NAME, &Burned { token_id }))
+        }
+        Effect::Shield {
+            token_id,
+            signer,
+            deed_account,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                token_address(&program, &token_id),
+                "the token account does not match its id"
+            );
+            let mut record = load_record(pre_data);
+            assert_eq!(record.token_id, token_id, "token id mismatch");
+            assert!(
+                record.linked.is_none(),
+                "linked token must be shielded through its linked authority"
+            );
+            assert_eq!(record.owner, signer, "signer does not own this token");
+            assert!(!record.shielded, "token is already shielded");
+            assert!(!record.frozen, "token is frozen");
+            let seed = require_private_deed_target(program, &token_id, deed_account);
+            record.shielded = true;
+            let deed = PrivateDeed {
+                version: VERSION,
+                collection_id: record.collection.map_or([0u8; 32], |(cid, _)| cid),
+                token_id,
+                expires: record.expires,
+            };
+            Response::set_state(to_bytes(&record))
+                .event(event(Shielded::SELECTOR_NAME, &Shielded { token_id }))
+                .send(effect_msg(
+                    deed_account,
+                    program,
+                    seed,
+                    &Effect::WriteDeed(deed),
+                ))
+        }
+        Effect::Unshield {
+            token_id,
+            signer,
+            deed_account,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                token_address(&program, &token_id),
+                "the token account does not match its id"
+            );
+            let mut record = load_record(pre_data);
+            assert_eq!(record.token_id, token_id, "token id mismatch");
+            assert!(
+                record.linked.is_none(),
+                "linked token must be unshielded through its linked authority"
+            );
+            assert_eq!(record.owner, signer, "signer does not own this token");
+            assert!(record.shielded, "token is not shielded");
+            let seed = require_private_deed_target(program, &token_id, deed_account);
+            record.shielded = false;
+            Response::set_state(to_bytes(&record))
+                .event(event(Unshielded::SELECTOR_NAME, &Unshielded { token_id }))
+                .send(effect_msg(
+                    deed_account,
+                    program,
+                    seed,
+                    &Effect::ClearDeed { token_id },
+                ))
+        }
+        Effect::WriteDeed(deed) => {
+            assert_eq!(
+                input.from,
+                Some(Actor::new(token_address(&program, &deed.token_id), program)),
+                "deed writes must come from the token PDA"
+            );
+            require_private_deed_target(program, &deed.token_id, input.receiver.account_id);
+            assert!(
+                input.is_authorized(),
+                "deed account must be authorized by private_seed_grant"
+            );
+            assert!(pre_data.is_empty(), "private deed already exists");
+            Response::set_state(to_bytes(&deed))
+        }
+        Effect::UpdateDeed(deed) => {
+            assert_eq!(
+                input.from,
+                Some(Actor::new(token_address(&program, &deed.token_id), program)),
+                "deed updates must come from the token PDA"
+            );
+            require_private_deed_target(program, &deed.token_id, input.receiver.account_id);
+            assert!(
+                input.is_authorized(),
+                "deed account must be authorized by private_seed_grant"
+            );
+            assert!(!pre_data.is_empty(), "private deed does not exist");
+            let existing: PrivateDeed =
+                borsh::from_slice(pre_data).expect("deed account holds a valid PrivateDeed");
+            assert_eq!(existing.token_id, deed.token_id, "private deed token id mismatch");
+            Response::set_state(to_bytes(&deed))
+        }
+        Effect::ClearDeed { token_id } => {
+            assert_eq!(
+                input.from,
+                Some(Actor::new(token_address(&program, &token_id), program)),
+                "deed clears must come from the token PDA"
+            );
+            require_private_deed_target(program, &token_id, input.receiver.account_id);
+            assert!(
+                input.is_authorized(),
+                "deed account must be authorized by private_seed_grant"
+            );
+            assert!(!pre_data.is_empty(), "private deed does not exist");
+            let existing: PrivateDeed =
+                borsh::from_slice(pre_data).expect("deed account holds a valid PrivateDeed");
+            assert_eq!(existing.token_id, token_id, "private deed token id mismatch");
+            Response::set_state(ActorState::empty())
+        }
+        Effect::Configure {
+            caller,
+            admin,
+            authorities,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                config_address(&program),
+                "the config account does not match"
+            );
+            assert!(
+                authorities.len() <= MAX_AUTHORITIES,
+                "too many authorities (max {MAX_AUTHORITIES})"
+            );
+            for i in 0..authorities.len() {
+                for j in (i + 1)..authorities.len() {
+                    assert_ne!(
+                        authorities[i].program, authorities[j].program,
+                        "duplicate authority program"
+                    );
+                    if let (Some(a), Some(b)) =
+                        (authorities[i].collection_id, authorities[j].collection_id)
+                    {
+                        assert_ne!(a, b, "duplicate reserved collection_id");
+                    }
+                }
+            }
+            if pre_data.is_empty() {
+                assert_eq!(
+                    caller, admin,
+                    "initial configure must be signed by the chosen admin"
+                );
+            } else {
+                let existing: Config =
+                    borsh::from_slice(pre_data).expect("config account holds a valid Config");
+                assert_eq!(
+                    caller, existing.admin,
+                    "only config admin can update config"
+                );
+            }
+            let config = Config {
+                version: VERSION,
+                admin,
+                authorities,
+            };
+            Response::set_state(to_bytes(&config))
+                .event(event(Configured::SELECTOR_NAME, &Configured { admin }))
+        }
+        Effect::RequireAuthority {
+            program: authority_program,
+            collection_id,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                config_address(&program),
+                "the config account does not match"
+            );
+            assert!(!pre_data.is_empty(), "nft config is not initialized");
+            let config: Config =
+                borsh::from_slice(pre_data).expect("config account holds a valid Config");
+            let entry = config
+                .authorities
+                .iter()
+                .find(|a| a.program == authority_program)
+                .expect("sender program is not an authorized linking authority");
+            if let Some(pinned_cid) = entry.collection_id {
+                assert_eq!(
+                    collection_id,
+                    Some(pinned_cid),
+                    "authority mint collection_id does not match pinned collection"
+                );
+            } else if let Some(cid) = collection_id {
+                assert!(
+                    !config
+                        .authorities
+                        .iter()
+                        .any(|a| a.collection_id == Some(cid)),
+                    "collection_id is reserved for another authority"
+                );
+            }
+            Response::keep_state()
+        }
+        Effect::RequireCollectionUnreserved { collection_id } => {
+            assert_eq!(
+                input.receiver.account_id,
+                config_address(&program),
+                "the config account does not match"
+            );
+            if !pre_data.is_empty() {
+                let config: Config =
+                    borsh::from_slice(pre_data).expect("config account holds a valid Config");
+                assert!(
+                    !config
+                        .authorities
+                        .iter()
+                        .any(|a| a.collection_id == Some(collection_id)),
+                    "collection id is reserved for a linked authority"
+                );
+            }
+            Response::keep_state()
         }
     }
 }
 
+fn handle_authority_sync(input: &ReceiveInput, op: AuthorityOp) -> Response {
+    let program = input.receiver.program_account_id;
+
+    match op {
+        AuthorityOp::Mint {
+            token_id,
+            owner,
+            linked,
+            collection,
+            content,
+            expires,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                token_address(&program, &token_id),
+                "the token account does not match its id"
+            );
+            assert!(input.pre_state.is_empty(), "token id already minted");
+            check_content(&content, &[]);
+            assert_eq!(
+                linked.target,
+                linked.name_target.target_id(),
+                "linked target does not match name_target"
+            );
+            let from = input.from.expect("authority mint requires a sender");
+            assert_eq!(
+                from,
+                Actor::new(linked.record_actor, linked.program),
+                "sender must match linked authority"
+            );
+            let authority_program = linked.program;
+            let collection_id = collection.map(|(cid, _)| cid);
+            let record = NftRecord {
+                version: VERSION,
+                token_id,
+                owner,
+                collection,
+                content,
+                sealed: Vec::new(),
+                linked: Some(linked),
+                shielded: false,
+                expires,
+                frozen: false,
+            };
+            Response::set_state(to_bytes(&record))
+                .event(event(Minted::SELECTOR_NAME, &Minted { token_id }))
+                .send(effect_msg(
+                    config_address(&program),
+                    program,
+                    config_seed(),
+                    &Effect::RequireAuthority {
+                        program: authority_program,
+                        collection_id,
+                    },
+                ))
+        }
+        AuthorityOp::Transfer {
+            token_id,
+            new_owner,
+        } => {
+            let (mut record, _) = load_linked(input, &token_id);
+            assert!(
+                !record.shielded,
+                "token is shielded; unshield before transfer"
+            );
+            assert!(!record.frozen, "token is frozen");
+            record.owner = new_owner;
+            record.sealed = Vec::new();
+            Response::set_state(to_bytes(&record))
+                .event(event(Transferred::SELECTOR_NAME, &Transferred { token_id }))
+        }
+        AuthorityOp::Burn { token_id } => {
+            let _ = load_linked(input, &token_id);
+            Response::set_state(ActorState::empty())
+                .event(event(Burned::SELECTOR_NAME, &Burned { token_id }))
+        }
+        AuthorityOp::SetExpiry { token_id, expires } => {
+            let (mut record, _) = load_linked(input, &token_id);
+            record.expires = expires;
+            Response::set_state(to_bytes(&record)).event(event(
+                ExpiryUpdated::SELECTOR_NAME,
+                &ExpiryUpdated { token_id, expires },
+            ))
+        }
+        AuthorityOp::Shield {
+            token_id,
+            deed_account,
+            expires,
+        } => {
+            let (mut record, _) = load_linked(input, &token_id);
+            assert!(!record.shielded, "token is already shielded");
+            assert!(!record.frozen, "token is frozen");
+            let seed = require_private_deed_target(program, &token_id, deed_account);
+            record.shielded = true;
+            record.expires = expires;
+            let deed = PrivateDeed {
+                version: VERSION,
+                collection_id: record.collection.map_or([0u8; 32], |(cid, _)| cid),
+                token_id,
+                expires,
+            };
+            Response::set_state(to_bytes(&record))
+                .event(event(Shielded::SELECTOR_NAME, &Shielded { token_id }))
+                .send(effect_msg(
+                    deed_account,
+                    program,
+                    seed,
+                    &Effect::WriteDeed(deed),
+                ))
+        }
+        AuthorityOp::Unshield {
+            token_id,
+            deed_account,
+        } => {
+            let (mut record, _) = load_linked(input, &token_id);
+            assert!(record.shielded, "token is not shielded");
+            let seed = require_private_deed_target(program, &token_id, deed_account);
+            record.shielded = false;
+            Response::set_state(to_bytes(&record))
+                .event(event(Unshielded::SELECTOR_NAME, &Unshielded { token_id }))
+                .send(effect_msg(
+                    deed_account,
+                    program,
+                    seed,
+                    &Effect::ClearDeed { token_id },
+                ))
+        }
+        AuthorityOp::RefreshDeed {
+            token_id,
+            deed_account,
+            expires,
+        } => {
+            let (mut record, _) = load_linked(input, &token_id);
+            assert!(record.shielded, "token is not shielded");
+            let seed = require_private_deed_target(program, &token_id, deed_account);
+            record.expires = expires;
+            let deed = PrivateDeed {
+                version: VERSION,
+                collection_id: record.collection.map_or([0u8; 32], |(cid, _)| cid),
+                token_id,
+                expires,
+            };
+            Response::set_state(to_bytes(&record))
+                .event(event(
+                    ExpiryUpdated::SELECTOR_NAME,
+                    &ExpiryUpdated { token_id, expires },
+                ))
+                .send(effect_msg(
+                    deed_account,
+                    program,
+                    seed,
+                    &Effect::UpdateDeed(deed),
+                ))
+        }
+        AuthorityOp::SetFrozen { token_id, frozen } => {
+            let (mut record, _) = load_linked(input, &token_id);
+            record.frozen = frozen;
+            Response::set_state(to_bytes(&record)).event(event(
+                FrozenUpdated::SELECTOR_NAME,
+                &FrozenUpdated { token_id, frozen },
+            ))
+        }
+    }
+}
+
+fn handle_read_state(input: &ReceiveInput) -> Response {
+    let reader = input
+        .from
+        .expect("ReadState requires a sender to reply to");
+    Response::keep_state()
+        .send(SyncMessage::new(reader, &StateReply::from(input)).with_lent_grant(input))
+}
+
+fn handle_require_holder(input: &ReceiveInput, tag: OwnerTag, now: Option<u64>) -> Response {
+    let record = load_record(&input.pre_state);
+    assert_eq!(record.owner, tag, "holder tag does not match token owner");
+    assert!(!record.frozen, "token is frozen");
+    if let Some(now) = now {
+        assert!(now < record.expires, "token has expired");
+        bounded_window(Response::keep_state(), now)
+    } else {
+        Response::keep_state()
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use lee_core::{native_token::NATIVE_TOKEN_PROGRAM_ID, program::ValidityWindows};
+
     use super::*;
 
     const PROGRAM: AccountId = AccountId::new([7; 32]);
+    const REGISTRY: AccountId = AccountId::new([9; 32]);
+    const EVIL_PROGRAM: AccountId = AccountId::new([0x66; 32]);
+    const READER_PROGRAM: AccountId = AccountId::new([0x55; 32]);
+    const ADMIN: AccountId = AccountId::new([10; 32]);
     const ALICE: AccountId = AccountId::new([1; 32]);
     const BOB: AccountId = AccountId::new([2; 32]);
     const PAYEE: AccountId = AccountId::new([3; 32]);
+    const RECORD_PDA: AccountId = AccountId::new([0x41; 32]);
+    const SUB_RECORD_PDA: AccountId = AccountId::new([0x42; 32]);
     const TOKEN_A: TokenId = [0xAA; 32];
     const TOKEN_B: TokenId = [0xBB; 32];
     const COLL: CollectionId = [0xCC; 32];
+    const SLOT_A: NameId = [0x11; 32];
+    const SUB_A: NameId = [0x22; 32];
 
-    fn meta(account_id: AccountId, is_authorized: bool) -> AccountMeta {
-        AccountMeta::new(account_id, is_authorized, PROGRAM)
+    fn lns_coll() -> CollectionId {
+        lns_collection_id(&REGISTRY)
     }
 
-    fn native(account_id: AccountId, is_authorized: bool) -> AccountMeta {
-        AccountMeta::native_balance(account_id, is_authorized)
-    }
-
-    fn input(accounts: Vec<AccountMeta>, instruction: &Instruction) -> PlanInput {
-        PlanInput {
-            self_account_id: PROGRAM,
-            caller_account_id: None,
-            accounts,
-            instruction_data: borsh::to_vec(instruction).expect("serializes"),
+    fn top_level_link() -> LinkedAuthority {
+        LinkedAuthority {
+            program: REGISTRY,
+            target: SLOT_A,
+            record_actor: RECORD_PDA,
+            name_target: NameTarget::TopLevel { slot_id: SLOT_A },
         }
+    }
+
+    fn subname_link() -> LinkedAuthority {
+        LinkedAuthority {
+            program: REGISTRY,
+            target: SUB_A,
+            record_actor: SUB_RECORD_PDA,
+            name_target: NameTarget::Subname {
+                parent_id: SLOT_A,
+                sub_id: SUB_A,
+            },
+        }
+    }
+
+    fn test_vpk(byte: u8) -> ViewingPublicKey {
+        borsh::from_slice(&borsh::to_vec(&vec![byte; VPK_LEN]).unwrap()).unwrap()
+    }
+
+    struct Delivery {
+        from: Option<Actor>,
+        to: Actor,
+        grants: BTreeSet<Actor>,
+        pda_seeds: BTreeSet<PdaSeed>,
+        message: Vec<u8>,
     }
 
     #[derive(Default)]
     struct Chain {
-        shards: std::collections::BTreeMap<AccountId, Vec<u8>>,
-        /// Native transfers the plans chained: (from, to, amount).
+        states: BTreeMap<Actor, ActorState>,
+        /// Private PDAs: `account_id -> (owning_program, seed)`.
+        private_pdas: BTreeMap<AccountId, (AccountId, PdaSeed)>,
+        /// Native transfers executed: `(from, to, amount)`.
         paid: Vec<(AccountId, AccountId, u128)>,
+        /// Registry transfer hooks observed: `(from, to, hook)`.
+        registry_hooks: Vec<(Actor, Actor, RegistryTransferHook)>,
+        /// State replies observed by `READER_PROGRAM`: `(from, to, grants, reply)`.
+        state_replies: Vec<(Actor, Actor, BTreeSet<Actor>, StateReply)>,
+        /// Emitted events.
+        events: Vec<(Actor, ProgramEvent)>,
+        /// Intersected validity window of the last transaction.
+        last_validity: ValidityWindows,
     }
 
     impl Chain {
-        fn run(&mut self, accounts: Vec<AccountMeta>, instruction: Instruction) {
-            let output = plan(&input(accounts, &instruction), instruction).output().clone();
-            let mut next = self.shards.clone();
-            for effect in &output.effects {
-                let account = effect.selector.account_id;
-                let before = next.get(&account).cloned().unwrap_or_default();
-                let decoded: Effect = borsh::from_slice(&effect.data).expect("decodes");
-                if let Some(after) = apply(decoded, &before) {
-                    next.insert(account, after);
+        fn fund(&mut self, account: AccountId, amount: u128) {
+            self.states.insert(
+                Actor::native_balance(account),
+                native_token::encode_balance(amount),
+            );
+        }
+
+        fn register_private_deed(
+            &mut self,
+            token_id: &TokenId,
+            npk_byte: u8,
+            vpk_byte: u8,
+        ) -> AccountId {
+            let npk = NullifierPublicKey([npk_byte; 32]);
+            let vpk = test_vpk(vpk_byte);
+            let addr = deed_address(&PROGRAM, token_id, &npk, &vpk);
+            self.private_pdas.insert(addr, (PROGRAM, deed_seed(token_id)));
+            addr
+        }
+
+        fn execute(
+            &mut self,
+            from: Option<Actor>,
+            to: Actor,
+            grants: BTreeSet<Actor>,
+            message: &Message,
+        ) {
+            let mut next_states = self.states.clone();
+            let mut validity = ValidityWindows::new_unbounded();
+            let mut stack = vec![Delivery {
+                from,
+                to,
+                grants,
+                pda_seeds: BTreeSet::new(),
+                message: to_bytes(message),
+            }];
+
+            while let Some(delivery) = stack.pop() {
+                let mut effective_grants = delivery.grants.clone();
+                if let (Some(from_actor), Some(&(pda_prog, pda_seed))) = (
+                    delivery.from,
+                    self.private_pdas.get(&delivery.to.account_id),
+                ) {
+                    if from_actor.program_account_id == pda_prog
+                        && delivery.pda_seeds.contains(&pda_seed)
+                    {
+                        effective_grants.insert(delivery.to);
+                    }
+                }
+                let pre_state = next_states
+                    .get(&delivery.to)
+                    .cloned()
+                    .unwrap_or_else(ActorState::empty);
+                let input = ReceiveInput {
+                    receiver: delivery.to,
+                    from: delivery.from,
+                    grants: effective_grants.clone(),
+                    pre_state,
+                    message: delivery.message,
+                };
+
+                if delivery.to.program_account_id == PROGRAM {
+                    let msg: Message = borsh::from_slice(&input.message).expect("decodes Message");
+                    let resp = handle(&input, msg);
+                    validity = validity
+                        .intersect(resp.validity)
+                        .expect("non-empty validity window intersection");
+                    if let Some(post) = resp.post_state {
+                        if post.is_empty() {
+                            next_states.remove(&delivery.to);
+                        } else {
+                            next_states.insert(delivery.to, post);
+                        }
+                    }
+                    for ev in resp.events {
+                        self.events.push((delivery.to, ev));
+                    }
+                    for sync in resp.sync_messages.into_iter().rev() {
+                        for g in &sync.grants {
+                            assert!(
+                                effective_grants.contains(g),
+                                "actor attached unheld grant {g:?}"
+                            );
+                        }
+                        stack.push(Delivery {
+                            from: Some(delivery.to),
+                            to: sync.to,
+                            grants: sync.grants,
+                            pda_seeds: sync.pda_seeds,
+                            message: sync.message,
+                        });
+                    }
+                } else if delivery.to.program_account_id == NATIVE_TOKEN_PROGRAM_ID {
+                    let transition =
+                        native_token::handle_message(&input).expect("native token succeeds");
+                    if let Some(post) = transition.response.post_state {
+                        if post.is_empty() {
+                            next_states.remove(&delivery.to);
+                        } else {
+                            next_states.insert(delivery.to, post);
+                        }
+                    }
+                    if let Ok(native_token::Message::Transfer { to, amount }) =
+                        borsh::from_slice::<native_token::Message>(&input.message)
+                    {
+                        self.paid.push((delivery.to.account_id, to, amount));
+                    }
+                } else if delivery.to.program_account_id == REGISTRY {
+                    let hook: RegistryTransferHook =
+                        borsh::from_slice(&input.message).expect("decodes RegistryTransferHook");
+                    let sender = delivery.from.expect("hook must have sender");
+                    self.registry_hooks.push((sender, delivery.to, hook));
+                } else if delivery.to.program_account_id == READER_PROGRAM {
+                    let reply: StateReply =
+                        borsh::from_slice(&input.message).expect("decodes StateReply");
+                    let sender = delivery.from.expect("reply must have sender");
+                    self.state_replies
+                        .push((sender, delivery.to, effective_grants, reply));
+                } else {
+                    panic!("unexpected target program {:?}", delivery.to.program_account_id);
                 }
             }
-            for call in &output.chained_calls {
-                assert!(call.program_account_id == NATIVE_TOKEN_PROGRAM_ID);
-                let native_token::Instruction::Transfer { amount } =
-                    borsh::from_slice(&call.instruction_data).expect("a native transfer");
-                self.paid.push((call.shard_selectors[0].account_id, call.shard_selectors[1].account_id, amount));
+
+            self.states = next_states;
+            self.last_validity = validity;
+        }
+
+        fn run_instruction(
+            &mut self,
+            signer: AccountId,
+            signed: bool,
+            extra_grants: impl IntoIterator<Item = Actor>,
+            instruction: Instruction,
+        ) {
+            let root = Actor::new(signer, PROGRAM);
+            let mut grants: BTreeSet<Actor> = extra_grants.into_iter().collect();
+            if signed {
+                grants.insert(root);
             }
-            self.shards = next;
+            self.execute(None, root, grants, &Message::Instruction(instruction));
+        }
+
+        fn run_authority(&mut self, from: Actor, token_id: &TokenId, op: AuthorityOp) {
+            let to = Actor::new(token_address(&PROGRAM, token_id), PROGRAM);
+            self.execute(Some(from), to, BTreeSet::new(), &Message::AuthoritySync(op));
+        }
+
+        fn configure_lns(&mut self) {
+            self.run_instruction(
+                ADMIN,
+                true,
+                [],
+                Instruction::Configure {
+                    admin: ADMIN,
+                    authorities: vec![AuthorizedProgram {
+                        program: REGISTRY,
+                        collection_id: Some(lns_coll()),
+                    }],
+                },
+            );
+        }
+
+        fn mint_linked(&mut self, token_id: TokenId, owner: AccountId, link: LinkedAuthority, expires: u64) {
+            let from = Actor::new(link.record_actor, link.program);
+            let tag = linked_owner_tag(&link.target, &owner);
+            self.run_authority(
+                from,
+                &token_id,
+                AuthorityOp::Mint {
+                    token_id,
+                    owner: tag,
+                    linked: link,
+                    collection: Some((lns_coll(), 0)),
+                    content: br#"{"name":"LNS Deed"}"#.to_vec(),
+                    expires,
+                },
+            );
         }
 
         fn record(&self, token_id: &TokenId) -> Option<NftRecord> {
-            let data = self.shards.get(&token_address(&PROGRAM, token_id))?;
-            (!data.is_empty()).then(|| borsh::from_slice(data).expect("valid record"))
+            let data = self
+                .states
+                .get(&Actor::new(token_address(&PROGRAM, token_id), PROGRAM))?;
+            (!data.is_empty()).then(|| borsh::from_slice(data).expect("valid NftRecord"))
+        }
+
+        fn deed(&self, deed_account: AccountId) -> Option<PrivateDeed> {
+            let data = self.states.get(&Actor::new(deed_account, PROGRAM))?;
+            (!data.is_empty()).then(|| borsh::from_slice(data).expect("valid PrivateDeed"))
         }
 
         fn collection(&self) -> CollectionRecord {
-            borsh::from_slice(&self.shards[&collection_address(&PROGRAM, &COLL)]).expect("valid collection")
+            let data = &self.states[&Actor::new(collection_address(&PROGRAM, &COLL), PROGRAM)];
+            borsh::from_slice(data).expect("valid CollectionRecord")
         }
 
         fn mint(&mut self, token_id: TokenId, minter: AccountId, content: &[u8]) {
-            self.run(
-                vec![meta(token_address(&PROGRAM, &token_id), false), meta(minter, true)],
-                Instruction::Mint { token_id, owner: None, content: content.to_vec(), sealed: vec![] },
+            self.run_instruction(
+                minter,
+                true,
+                [],
+                Instruction::Mint {
+                    token_id,
+                    owner: None,
+                    content: content.to_vec(),
+                    sealed: vec![],
+                },
             );
         }
 
         fn create(&mut self, price: u128, supply: u32) {
-            self.run(
-                vec![meta(collection_address(&PROGRAM, &COLL), false), meta(ALICE, true)],
+            self.run_instruction(
+                ALICE,
+                true,
+                [],
                 Instruction::CreateCollection {
                     collection_id: COLL,
                     payee: (price > 0).then_some(Payee::Public(PAYEE)),
@@ -560,26 +1822,28 @@ mod tests {
         }
 
         fn buy(&mut self, buyer: AccountId, serial: u32, price: u128) {
-            let collection = meta(collection_address(&PROGRAM, &COLL), false);
-            let token = meta(token_address(&PROGRAM, &serial_token_id(&COLL, serial)), false);
-            let accounts = if price == 0 {
-                vec![collection, token, meta(buyer, true)]
+            let extra = if price > 0 {
+                vec![Actor::native_balance(buyer)]
             } else {
-                vec![collection, token, native(buyer, true), native(PAYEE, false)]
+                vec![]
             };
-            self.run(
-                accounts,
+            self.run_instruction(
+                buyer,
+                true,
+                extra,
                 Instruction::MintFromCollection {
                     collection_id: COLL,
                     serial,
                     price,
                     payee: (price > 0).then_some(Payee::Public(PAYEE)),
-                    payee_identifier: None,
+                    payee_opening: None,
                     owner: None,
                 },
             );
         }
     }
+
+    // ---- Ordinary (unlinked) NFT tests (v2 parity on v0.4.0) ----
 
     #[test]
     fn mint_creates_a_record_owned_by_the_minter() {
@@ -594,6 +1858,10 @@ mod tests {
                 collection: None,
                 content: b"{}".to_vec(),
                 sealed: vec![],
+                linked: None,
+                shielded: false,
+                expires: u64::MAX,
+                frozen: false,
             })
         );
     }
@@ -601,8 +1869,10 @@ mod tests {
     #[test]
     fn mint_can_go_to_another_owner() {
         let mut chain = Chain::default();
-        chain.run(
-            vec![meta(token_address(&PROGRAM, &TOKEN_A), false), meta(ALICE, true)],
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
             Instruction::Mint {
                 token_id: TOKEN_A,
                 owner: Some(owner_tag(&TOKEN_A, &BOB)),
@@ -627,9 +1897,16 @@ mod tests {
     #[should_panic(expected = "the account must sign")]
     fn mint_needs_a_signature() {
         let mut chain = Chain::default();
-        chain.run(
-            vec![meta(token_address(&PROGRAM, &TOKEN_A), false), meta(ALICE, false)],
-            Instruction::Mint { token_id: TOKEN_A, owner: None, content: vec![], sealed: vec![] },
+        chain.run_instruction(
+            ALICE,
+            false,
+            [],
+            Instruction::Mint {
+                token_id: TOKEN_A,
+                owner: None,
+                content: vec![],
+                sealed: vec![],
+            },
         );
     }
 
@@ -637,18 +1914,23 @@ mod tests {
     fn transfer_changes_the_owner_and_can_reseal() {
         let mut chain = Chain::default();
         chain.mint(TOKEN_A, ALICE, b"data");
-        chain.run(
-            vec![meta(token_address(&PROGRAM, &TOKEN_A), false), meta(ALICE, true)],
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
             Instruction::Transfer {
                 token_id: TOKEN_A,
                 new_owner: owner_tag(&TOKEN_A, &BOB),
                 sealed: Some(b"for bob".to_vec()),
+                now: None,
+                linked_target: None,
             },
         );
         let record = chain.record(&TOKEN_A).expect("exists");
         assert_eq!(record.owner, owner_tag(&TOKEN_A, &BOB));
         assert_eq!(record.sealed, b"for bob");
         assert_eq!(record.content, b"data");
+        assert!(chain.registry_hooks.is_empty());
     }
 
     #[test]
@@ -656,9 +1938,17 @@ mod tests {
     fn non_owner_cannot_transfer() {
         let mut chain = Chain::default();
         chain.mint(TOKEN_A, ALICE, b"data");
-        chain.run(
-            vec![meta(token_address(&PROGRAM, &TOKEN_A), false), meta(BOB, true)],
-            Instruction::Transfer { token_id: TOKEN_A, new_owner: owner_tag(&TOKEN_A, &BOB), sealed: None },
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: TOKEN_A,
+                new_owner: owner_tag(&TOKEN_A, &BOB),
+                sealed: None,
+                now: None,
+                linked_target: None,
+            },
         );
     }
 
@@ -666,10 +1956,7 @@ mod tests {
     fn burn_removes_the_record() {
         let mut chain = Chain::default();
         chain.mint(TOKEN_A, ALICE, b"data");
-        chain.run(
-            vec![meta(token_address(&PROGRAM, &TOKEN_A), false), meta(ALICE, true)],
-            Instruction::Burn { token_id: TOKEN_A },
-        );
+        chain.run_instruction(ALICE, true, [], Instruction::Burn { token_id: TOKEN_A });
         assert_eq!(chain.record(&TOKEN_A), None);
     }
 
@@ -678,20 +1965,14 @@ mod tests {
     fn non_owner_cannot_burn() {
         let mut chain = Chain::default();
         chain.mint(TOKEN_A, ALICE, b"data");
-        chain.run(
-            vec![meta(token_address(&PROGRAM, &TOKEN_A), false), meta(BOB, true)],
-            Instruction::Burn { token_id: TOKEN_A },
-        );
+        chain.run_instruction(BOB, true, [], Instruction::Burn { token_id: TOKEN_A });
     }
 
     #[test]
     #[should_panic(expected = "token does not exist")]
     fn cannot_burn_unminted_token() {
         let mut chain = Chain::default();
-        chain.run(
-            vec![meta(token_address(&PROGRAM, &TOKEN_A), false), meta(ALICE, true)],
-            Instruction::Burn { token_id: TOKEN_A },
-        );
+        chain.run_instruction(ALICE, true, [], Instruction::Burn { token_id: TOKEN_A });
     }
 
     #[test]
@@ -699,10 +1980,7 @@ mod tests {
         let mut chain = Chain::default();
         chain.mint(TOKEN_A, ALICE, b"a");
         chain.mint(TOKEN_B, BOB, b"b");
-        chain.run(
-            vec![meta(token_address(&PROGRAM, &TOKEN_A), false), meta(ALICE, true)],
-            Instruction::Burn { token_id: TOKEN_A },
-        );
+        chain.run_instruction(ALICE, true, [], Instruction::Burn { token_id: TOKEN_A });
         assert_eq!(chain.record(&TOKEN_B).expect("still exists").content, b"b");
     }
 
@@ -719,18 +1997,10 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "the token account does not match its id")]
-    fn wrong_token_account_is_refused() {
-        let mut chain = Chain::default();
-        chain.run(
-            vec![meta(token_address(&PROGRAM, &TOKEN_B), false), meta(ALICE, true)],
-            Instruction::Mint { token_id: TOKEN_A, owner: None, content: vec![], sealed: vec![] },
-        );
-    }
-
-    #[test]
     fn a_paid_collection_sells_in_order_and_pays_the_payee() {
         let mut chain = Chain::default();
+        chain.fund(BOB, 1_000);
+        chain.fund(ALICE, 1_000);
         chain.create(500, 2);
         chain.buy(BOB, 1, 500);
         chain.buy(ALICE, 2, 500);
@@ -749,6 +2019,27 @@ mod tests {
         chain.buy(BOB, 1, 0);
         assert!(chain.paid.is_empty());
         assert_eq!(chain.collection().minted, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "payer must authorize native balance transfer")]
+    fn paid_mint_requires_native_balance_grant() {
+        let mut chain = Chain::default();
+        chain.fund(BOB, 1_000);
+        chain.create(500, 1);
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::MintFromCollection {
+                collection_id: COLL,
+                serial: 1,
+                price: 500,
+                payee: Some(Payee::Public(PAYEE)),
+                payee_opening: None,
+                owner: None,
+            },
+        );
     }
 
     #[test]
@@ -772,6 +2063,7 @@ mod tests {
     #[should_panic(expected = "price or payee does not match")]
     fn underpaying_is_refused() {
         let mut chain = Chain::default();
+        chain.fund(BOB, 1_000);
         chain.create(500, 5);
         chain.buy(BOB, 1, 1);
     }
@@ -784,55 +2076,59 @@ mod tests {
         chain.buy(BOB, 1, 0);
     }
 
+    fn private_payee() -> Payee {
+        Payee::Private {
+            npk: [9; 32],
+            vpk: vec![5; VPK_LEN],
+        }
+    }
+
     #[test]
-    #[should_panic(expected = "the payee account does not match")]
-    fn paying_someone_else_is_refused() {
+    fn a_private_payee_is_paid_at_the_account_its_keys_and_opening_give() {
         let mut chain = Chain::default();
-        chain.create(500, 5);
-        chain.run(
-            vec![
-                meta(collection_address(&PROGRAM, &COLL), false),
-                meta(token_address(&PROGRAM, &serial_token_id(&COLL, 1)), false),
-                native(BOB, true),
-                native(ALICE, false),
-            ],
-            Instruction::MintFromCollection {
+        chain.fund(BOB, 1_000);
+        let payee = private_payee();
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::CreateCollection {
                 collection_id: COLL,
-                serial: 1,
+                payee: Some(payee.clone()),
                 price: 500,
-                payee: Some(Payee::Public(PAYEE)),
-                payee_identifier: None,
-                owner: None,
+                supply: 3,
+                content: vec![],
             },
         );
-    }
-
-    fn private_payee() -> Payee {
-        Payee::Private { npk: [9; 32], vpk: vec![5; VPK_LEN] }
-    }
-
-    fn buy_private(chain: &mut Chain, payee: &Payee, paid: AccountId, identifier: [u8; 32]) {
-        chain.run(
-            vec![
-                meta(collection_address(&PROGRAM, &COLL), false),
-                meta(token_address(&PROGRAM, &serial_token_id(&COLL, 1)), false),
-                native(BOB, true),
-                native(paid, false),
-            ],
+        let opening = [4; 32];
+        let expected = payee.account(Some(opening));
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
             Instruction::MintFromCollection {
                 collection_id: COLL,
                 serial: 1,
                 price: 500,
                 payee: Some(payee.clone()),
-                payee_identifier: Some(identifier),
+                payee_opening: Some(opening),
                 owner: None,
             },
         );
+        assert_eq!(chain.paid, vec![(BOB, expected, 500)]);
+        assert_ne!(expected, payee.account(Some([5; 32])));
+        assert_ne!(expected, payee.account(None));
     }
 
-    fn create_private(chain: &mut Chain) {
-        chain.run(
-            vec![meta(collection_address(&PROGRAM, &COLL), false), meta(ALICE, true)],
+    #[test]
+    #[should_panic(expected = "price or payee does not match")]
+    fn a_private_payee_cannot_be_swapped_for_other_keys() {
+        let mut chain = Chain::default();
+        chain.fund(BOB, 1_000);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
             Instruction::CreateCollection {
                 collection_id: COLL,
                 payee: Some(private_payee()),
@@ -841,35 +2137,23 @@ mod tests {
                 content: vec![],
             },
         );
-    }
-
-    #[test]
-    fn a_private_payee_is_paid_at_the_account_its_keys_and_identifier_give() {
-        let mut chain = Chain::default();
-        create_private(&mut chain);
-        let payee = private_payee();
-        let paid = payee.account(Some([4; 32]));
-        buy_private(&mut chain, &payee, paid, [4; 32]);
-        assert_eq!(chain.paid, vec![(BOB, paid, 500)]);
-        assert_ne!(paid, payee.account(Some([5; 32])), "each identifier is its own account");
-    }
-
-    #[test]
-    #[should_panic(expected = "the payee account does not match")]
-    fn a_private_payee_cannot_be_swapped_for_another_account() {
-        let mut chain = Chain::default();
-        create_private(&mut chain);
-        buy_private(&mut chain, &private_payee(), BOB, [4; 32]);
-    }
-
-    #[test]
-    #[should_panic(expected = "price or payee does not match")]
-    fn a_private_payee_cannot_be_swapped_for_other_keys() {
-        let mut chain = Chain::default();
-        create_private(&mut chain);
-        let other = Payee::Private { npk: [8; 32], vpk: vec![5; VPK_LEN] };
-        let paid = other.account(Some([4; 32]));
-        buy_private(&mut chain, &other, paid, [4; 32]);
+        let other = Payee::Private {
+            npk: [8; 32],
+            vpk: vec![5; VPK_LEN],
+        };
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MintFromCollection {
+                collection_id: COLL,
+                serial: 1,
+                price: 500,
+                payee: Some(other),
+                payee_opening: Some([4; 32]),
+                owner: None,
+            },
+        );
     }
 
     #[test]
@@ -884,9 +2168,17 @@ mod tests {
     #[should_panic(expected = "a priced collection needs a payee")]
     fn a_priced_collection_needs_a_payee() {
         let mut chain = Chain::default();
-        chain.run(
-            vec![meta(collection_address(&PROGRAM, &COLL), false), meta(ALICE, true)],
-            Instruction::CreateCollection { collection_id: COLL, payee: None, price: 5, supply: 1, content: vec![] },
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::CreateCollection {
+                collection_id: COLL,
+                payee: None,
+                price: 5,
+                supply: 1,
+                content: vec![],
+            },
         );
     }
 
@@ -895,5 +2187,1130 @@ mod tests {
     fn zero_supply_is_refused() {
         let mut chain = Chain::default();
         chain.create(0, 0);
+    }
+
+    // ---- Actor boundary & Config tests ----
+
+    #[test]
+    #[should_panic(expected = "effects may only be sent by this program")]
+    fn direct_effect_from_root_is_refused() {
+        let mut chain = Chain::default();
+        let to = Actor::new(token_address(&PROGRAM, &TOKEN_A), PROGRAM);
+        chain.execute(
+            None,
+            to,
+            BTreeSet::new(),
+            &Message::Effect(Effect::Burn {
+                token_id: TOKEN_A,
+                signer: owner_tag(&TOKEN_A, &ALICE),
+            }),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "effects may only be sent by this program")]
+    fn direct_effect_from_foreign_program_is_refused() {
+        let mut chain = Chain::default();
+        let to = Actor::new(token_address(&PROGRAM, &TOKEN_A), PROGRAM);
+        chain.execute(
+            Some(Actor::new(RECORD_PDA, EVIL_PROGRAM)),
+            to,
+            BTreeSet::new(),
+            &Message::Effect(Effect::Burn {
+                token_id: TOKEN_A,
+                signer: owner_tag(&TOKEN_A, &ALICE),
+            }),
+        );
+    }
+
+    #[test]
+    fn configure_sets_admin_and_authorities_and_allows_admin_update() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        let cfg_bytes = &chain.states[&Actor::new(config_address(&PROGRAM), PROGRAM)];
+        let cfg: Config = borsh::from_slice(cfg_bytes).unwrap();
+        assert_eq!(cfg.version, VERSION);
+        assert_eq!(cfg.admin, ADMIN);
+        assert_eq!(cfg.authorities.len(), 1);
+        assert_eq!(cfg.authorities[0].program, REGISTRY);
+
+        // Admin rotates admin to BOB
+        chain.run_instruction(
+            ADMIN,
+            true,
+            [],
+            Instruction::Configure {
+                admin: BOB,
+                authorities: cfg.authorities,
+            },
+        );
+        let cfg_bytes = &chain.states[&Actor::new(config_address(&PROGRAM), PROGRAM)];
+        let cfg: Config = borsh::from_slice(cfg_bytes).unwrap();
+        assert_eq!(cfg.admin, BOB);
+    }
+
+    #[test]
+    #[should_panic(expected = "only config admin can update config")]
+    fn non_admin_cannot_update_config() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Configure {
+                admin: ALICE,
+                authorities: vec![],
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate authority program")]
+    fn configure_rejects_duplicate_authority() {
+        let mut chain = Chain::default();
+        chain.run_instruction(
+            ADMIN,
+            true,
+            [],
+            Instruction::Configure {
+                admin: ADMIN,
+                authorities: vec![
+                    AuthorizedProgram {
+                        program: REGISTRY,
+                        collection_id: Some(lns_coll()),
+                    },
+                    AuthorizedProgram {
+                        program: REGISTRY,
+                        collection_id: None,
+                    },
+                ],
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "collection id is reserved for a linked authority")]
+    fn create_collection_refuses_reserved_authority_collection_id() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::CreateCollection {
+                collection_id: lns_coll(),
+                payee: None,
+                price: 0,
+                supply: 10,
+                content: vec![],
+            },
+        );
+    }
+
+    // ---- Linked token (LNS) lifecycle tests ----
+
+    #[test]
+    fn authority_mint_creates_linked_record_for_top_level_and_subname() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 2_000_000);
+        chain.mint_linked(TOKEN_B, BOB, subname_link(), u64::MAX);
+
+        let rec_a = chain.record(&TOKEN_A).expect("top-level exists");
+        assert_eq!(rec_a.owner, linked_owner_tag(&SLOT_A, &ALICE));
+        assert_eq!(record_owner_tag(&rec_a, &ALICE), rec_a.owner);
+        assert_eq!(rec_a.linked, Some(top_level_link()));
+        assert_eq!(rec_a.collection, Some((lns_coll(), 0)));
+        assert_eq!(rec_a.expires, 2_000_000);
+        assert!(!rec_a.shielded);
+        assert!(!rec_a.frozen);
+
+        let rec_b = chain.record(&TOKEN_B).expect("subname exists");
+        assert_eq!(rec_b.owner, linked_owner_tag(&SUB_A, &BOB));
+        assert_eq!(rec_b.linked, Some(subname_link()));
+        assert_eq!(rec_b.expires, u64::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "nft config is not initialized")]
+    fn authority_mint_refused_when_config_uninitialized() {
+        let mut chain = Chain::default();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), u64::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "sender program is not an authorized linking authority")]
+    fn authority_mint_refused_for_unauthorized_program() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        let link = LinkedAuthority {
+            program: EVIL_PROGRAM,
+            target: SLOT_A,
+            record_actor: RECORD_PDA,
+            name_target: NameTarget::TopLevel { slot_id: SLOT_A },
+        };
+        chain.run_authority(
+            Actor::new(RECORD_PDA, EVIL_PROGRAM),
+            &TOKEN_A,
+            AuthorityOp::Mint {
+                token_id: TOKEN_A,
+                owner: linked_owner_tag(&SLOT_A, &ALICE),
+                linked: link,
+                collection: Some((lns_coll(), 0)),
+                content: vec![],
+                expires: u64::MAX,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "sender must match linked authority")]
+    fn authority_mint_refused_when_sender_does_not_match_linked_record_actor() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.run_authority(
+            Actor::new(SUB_RECORD_PDA, REGISTRY),
+            &TOKEN_A,
+            AuthorityOp::Mint {
+                token_id: TOKEN_A,
+                owner: linked_owner_tag(&SLOT_A, &ALICE),
+                linked: top_level_link(),
+                collection: Some((lns_coll(), 0)),
+                content: vec![],
+                expires: u64::MAX,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "authority mint collection_id does not match pinned collection")]
+    fn authority_mint_refused_when_collection_mismatches_pin() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.run_authority(
+            Actor::new(RECORD_PDA, REGISTRY),
+            &TOKEN_A,
+            AuthorityOp::Mint {
+                token_id: TOKEN_A,
+                owner: linked_owner_tag(&SLOT_A, &ALICE),
+                linked: top_level_link(),
+                collection: Some((COLL, 0)),
+                content: vec![],
+                expires: u64::MAX,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "linked target does not match name_target")]
+    fn authority_mint_refused_when_target_mismatches_name_target() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        let bad_link = LinkedAuthority {
+            program: REGISTRY,
+            target: SUB_A,
+            record_actor: RECORD_PDA,
+            name_target: NameTarget::TopLevel { slot_id: SLOT_A },
+        };
+        chain.run_authority(
+            Actor::new(RECORD_PDA, REGISTRY),
+            &TOKEN_A,
+            AuthorityOp::Mint {
+                token_id: TOKEN_A,
+                owner: linked_owner_tag(&SUB_A, &ALICE),
+                linked: bad_link,
+                collection: Some((lns_coll(), 0)),
+                content: vec![],
+                expires: u64::MAX,
+            },
+        );
+    }
+
+    #[test]
+    fn authority_transfer_updates_owner_without_callback() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 5_000_000);
+        let bob_tag = linked_owner_tag(&SLOT_A, &BOB);
+        chain.run_authority(
+            Actor::new(RECORD_PDA, REGISTRY),
+            &TOKEN_A,
+            AuthorityOp::Transfer {
+                token_id: TOKEN_A,
+                new_owner: bob_tag,
+            },
+        );
+        assert_eq!(chain.record(&TOKEN_A).unwrap().owner, bob_tag);
+        assert!(chain.registry_hooks.is_empty(), "Path A must not call back");
+    }
+
+    #[test]
+    #[should_panic(expected = "sender is not the token's linked authority")]
+    fn authority_transfer_refused_from_wrong_record_actor() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 5_000_000);
+        chain.run_authority(
+            Actor::new(SUB_RECORD_PDA, REGISTRY),
+            &TOKEN_A,
+            AuthorityOp::Transfer {
+                token_id: TOKEN_A,
+                new_owner: linked_owner_tag(&SLOT_A, &BOB),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "token has no linked authority")]
+    fn authority_transfer_refused_on_unlinked_token() {
+        let mut chain = Chain::default();
+        chain.mint(TOKEN_A, ALICE, b"{}");
+        chain.run_authority(
+            Actor::new(RECORD_PDA, REGISTRY),
+            &TOKEN_A,
+            AuthorityOp::Transfer {
+                token_id: TOKEN_A,
+                new_owner: owner_tag(&TOKEN_A, &BOB),
+            },
+        );
+    }
+
+    #[test]
+    fn linked_nft_transfer_moves_owner_notifies_registry_and_bounds_window() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 5_000_000);
+
+        let now = 1_000_000;
+        let bob_tag = linked_owner_tag(&SLOT_A, &BOB);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: TOKEN_A,
+                new_owner: bob_tag,
+                sealed: None,
+                now: Some(now),
+                linked_target: Some(SLOT_A),
+            },
+        );
+
+        let rec = chain.record(&TOKEN_A).unwrap();
+        assert_eq!(rec.owner, bob_tag);
+        assert_eq!(chain.last_validity.timestamps.start(), Some(now));
+        assert_eq!(
+            chain.last_validity.timestamps.end(),
+            Some(now + TIME_WINDOW_MS)
+        );
+        assert_eq!(chain.registry_hooks.len(), 1);
+        let (from, to, hook) = &chain.registry_hooks[0];
+        assert_eq!(*from, Actor::new(token_address(&PROGRAM, &TOKEN_A), PROGRAM));
+        assert_eq!(*to, Actor::new(RECORD_PDA, REGISTRY));
+        assert_eq!(
+            *hook,
+            RegistryTransferHook {
+                target: NameTarget::TopLevel { slot_id: SLOT_A },
+                token_id: TOKEN_A,
+                expected_old_owner: linked_owner_tag(&SLOT_A, &ALICE),
+                new_owner: bob_tag,
+                now,
+            }
+        );
+    }
+
+    #[test]
+    fn linked_subname_transfer_emits_subname_hook() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_B, ALICE, subname_link(), u64::MAX);
+
+        let now = 1_000_000;
+        let bob_tag = linked_owner_tag(&SUB_A, &BOB);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: TOKEN_B,
+                new_owner: bob_tag,
+                sealed: None,
+                now: Some(now),
+                linked_target: Some(SUB_A),
+            },
+        );
+        assert_eq!(chain.registry_hooks.len(), 1);
+        assert_eq!(
+            chain.registry_hooks[0].2.target,
+            NameTarget::Subname {
+                parent_id: SLOT_A,
+                sub_id: SUB_A,
+            }
+        );
+        assert_eq!(chain.registry_hooks[0].1, Actor::new(SUB_RECORD_PDA, REGISTRY));
+    }
+
+    #[test]
+    #[should_panic(expected = "linked token has expired")]
+    fn linked_nft_transfer_refused_when_expired_or_in_grace() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 1_000_000);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: TOKEN_A,
+                new_owner: linked_owner_tag(&SLOT_A, &BOB),
+                sealed: None,
+                now: Some(1_000_000),
+                linked_target: Some(SLOT_A),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "linked token transfer requires `now` timestamp")]
+    fn linked_nft_transfer_refused_without_now() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 5_000_000);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: TOKEN_A,
+                new_owner: linked_owner_tag(&SLOT_A, &BOB),
+                sealed: None,
+                now: None,
+                linked_target: Some(SLOT_A),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "linked token transfer must use linked target")]
+    fn linked_nft_transfer_refused_with_missing_or_wrong_linked_target() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 5_000_000);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: TOKEN_A,
+                new_owner: linked_owner_tag(&SLOT_A, &BOB),
+                sealed: None,
+                now: Some(1_000),
+                linked_target: None,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "signer does not own this token")]
+    fn linked_nft_transfer_refused_for_non_owner() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 5_000_000);
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: TOKEN_A,
+                new_owner: linked_owner_tag(&SLOT_A, &BOB),
+                sealed: None,
+                now: Some(1_000),
+                linked_target: Some(SLOT_A),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "linked token can only be burned by its linked authority")]
+    fn direct_burn_on_linked_token_is_refused() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 5_000_000);
+        chain.run_instruction(ALICE, true, [], Instruction::Burn { token_id: TOKEN_A });
+    }
+
+    #[test]
+    fn authority_set_expiry_unfreezes_after_renewal() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 1_000);
+        chain.run_authority(
+            Actor::new(RECORD_PDA, REGISTRY),
+            &TOKEN_A,
+            AuthorityOp::SetExpiry {
+                token_id: TOKEN_A,
+                expires: 9_000_000,
+            },
+        );
+        assert_eq!(chain.record(&TOKEN_A).unwrap().expires, 9_000_000);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: TOKEN_A,
+                new_owner: linked_owner_tag(&SLOT_A, &BOB),
+                sealed: None,
+                now: Some(2_000),
+                linked_target: Some(SLOT_A),
+            },
+        );
+        assert_eq!(chain.record(&TOKEN_A).unwrap().owner, linked_owner_tag(&SLOT_A, &BOB));
+    }
+
+    #[test]
+    #[should_panic(expected = "token is frozen")]
+    fn authority_set_frozen_blocks_direct_transfer() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 9_000_000);
+        chain.run_authority(
+            Actor::new(RECORD_PDA, REGISTRY),
+            &TOKEN_A,
+            AuthorityOp::SetFrozen {
+                token_id: TOKEN_A,
+                frozen: true,
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: TOKEN_A,
+                new_owner: linked_owner_tag(&SLOT_A, &BOB),
+                sealed: None,
+                now: Some(2_000),
+                linked_target: Some(SLOT_A),
+            },
+        );
+    }
+
+    #[test]
+    fn authority_unfreeze_restores_transfer() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 9_000_000);
+        let auth = Actor::new(RECORD_PDA, REGISTRY);
+        chain.run_authority(
+            auth,
+            &TOKEN_A,
+            AuthorityOp::SetFrozen {
+                token_id: TOKEN_A,
+                frozen: true,
+            },
+        );
+        chain.run_authority(
+            auth,
+            &TOKEN_A,
+            AuthorityOp::SetFrozen {
+                token_id: TOKEN_A,
+                frozen: false,
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: TOKEN_A,
+                new_owner: linked_owner_tag(&SLOT_A, &BOB),
+                sealed: None,
+                now: Some(2_000),
+                linked_target: Some(SLOT_A),
+            },
+        );
+        assert_eq!(chain.record(&TOKEN_A).unwrap().owner, linked_owner_tag(&SLOT_A, &BOB));
+    }
+
+    #[test]
+    fn authority_burn_succeeds_even_when_frozen_and_shielded_and_allows_remint() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 1_000);
+        let deed_pda = chain.register_private_deed(&TOKEN_A, 1, 2);
+        let auth = Actor::new(RECORD_PDA, REGISTRY);
+        chain.run_authority(
+            auth,
+            &TOKEN_A,
+            AuthorityOp::Shield {
+                token_id: TOKEN_A,
+                deed_account: deed_pda,
+                expires: 1_000,
+            },
+        );
+        chain.run_authority(
+            auth,
+            &TOKEN_A,
+            AuthorityOp::SetFrozen {
+                token_id: TOKEN_A,
+                frozen: true,
+            },
+        );
+        // Lapsed re-registration burns old T1 and mints fresh T2.
+        chain.run_authority(auth, &TOKEN_A, AuthorityOp::Burn { token_id: TOKEN_A });
+        assert_eq!(chain.record(&TOKEN_A), None);
+
+        chain.mint_linked(TOKEN_B, BOB, top_level_link(), 9_000_000);
+        assert_eq!(chain.record(&TOKEN_B).unwrap().owner, linked_owner_tag(&SLOT_A, &BOB));
+    }
+
+    // ---- LP-0001 PrivateDeed Shield / Unshield / Refresh / ReadState / RequireHolder ----
+
+    #[test]
+    fn unlinked_token_shield_read_state_and_unshield_round_trip() {
+        let mut chain = Chain::default();
+        chain.create(0, 10);
+        chain.buy(ALICE, 1, 0);
+        let tid = serial_token_id(&COLL, 1);
+        let deed_pda = chain.register_private_deed(&tid, 3, 4);
+
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Shield {
+                token_id: tid,
+                deed_account: deed_pda,
+            },
+        );
+        assert!(chain.record(&tid).unwrap().shielded);
+        assert_eq!(
+            chain.deed(deed_pda),
+            Some(PrivateDeed {
+                version: VERSION,
+                collection_id: COLL,
+                token_id: tid,
+                expires: u64::MAX,
+            })
+        );
+
+        // Gate reads PrivateDeed via Message::ReadState, lending its own grant.
+        let gate = Actor::new(ALICE, READER_PROGRAM);
+        let deed_actor = Actor::new(deed_pda, PROGRAM);
+        chain.execute(Some(gate), deed_actor, BTreeSet::from([gate]), &Message::ReadState);
+        assert_eq!(chain.state_replies.len(), 1);
+        let (reply_from, reply_to, returned_grants, reply) = &chain.state_replies[0];
+        assert_eq!(*reply_from, deed_actor);
+        assert_eq!(*reply_to, gate);
+        assert!(returned_grants.contains(&gate));
+        let decoded: PrivateDeed = borsh::from_slice(&reply.state).unwrap();
+        assert_eq!(decoded.collection_id, COLL);
+        assert_eq!(decoded.token_id, tid);
+
+        // Unshield clears deed_pda and re-enables transfer.
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Unshield {
+                token_id: tid,
+                deed_account: deed_pda,
+            },
+        );
+        assert!(!chain.record(&tid).unwrap().shielded);
+        assert_eq!(chain.deed(deed_pda), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "token is shielded; unshield before transfer")]
+    fn shielded_unlinked_token_cannot_transfer() {
+        let mut chain = Chain::default();
+        chain.mint(TOKEN_A, ALICE, b"{}");
+        let deed_pda = chain.register_private_deed(&TOKEN_A, 3, 4);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Shield {
+                token_id: TOKEN_A,
+                deed_account: deed_pda,
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: TOKEN_A,
+                new_owner: owner_tag(&TOKEN_A, &BOB),
+                sealed: None,
+                now: None,
+                linked_target: None,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "token is shielded; unshield before burn")]
+    fn shielded_unlinked_token_cannot_burn() {
+        let mut chain = Chain::default();
+        chain.mint(TOKEN_A, ALICE, b"{}");
+        let deed_pda = chain.register_private_deed(&TOKEN_A, 3, 4);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Shield {
+                token_id: TOKEN_A,
+                deed_account: deed_pda,
+            },
+        );
+        chain.run_instruction(ALICE, true, [], Instruction::Burn { token_id: TOKEN_A });
+    }
+
+    #[test]
+    fn authority_shield_set_expiry_refresh_and_unshield_linked_token() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 1_000_000);
+        let deed_pda = chain.register_private_deed(&TOKEN_A, 5, 6);
+        let auth = Actor::new(RECORD_PDA, REGISTRY);
+
+        chain.run_authority(
+            auth,
+            &TOKEN_A,
+            AuthorityOp::Shield {
+                token_id: TOKEN_A,
+                deed_account: deed_pda,
+                expires: 1_000_000,
+            },
+        );
+        assert!(chain.record(&TOKEN_A).unwrap().shielded);
+        assert_eq!(chain.deed(deed_pda).unwrap().expires, 1_000_000);
+        assert_eq!(chain.deed(deed_pda).unwrap().collection_id, lns_coll());
+
+        // Public renewal while shielded updates NftRecord.expires.
+        chain.run_authority(
+            auth,
+            &TOKEN_A,
+            AuthorityOp::SetExpiry {
+                token_id: TOKEN_A,
+                expires: 9_000_000,
+            },
+        );
+        assert_eq!(chain.record(&TOKEN_A).unwrap().expires, 9_000_000);
+        assert_eq!(chain.deed(deed_pda).unwrap().expires, 1_000_000);
+
+        // Private RefreshDeed bumps PrivateDeed.expires.
+        chain.run_authority(
+            auth,
+            &TOKEN_A,
+            AuthorityOp::RefreshDeed {
+                token_id: TOKEN_A,
+                deed_account: deed_pda,
+                expires: 9_000_000,
+            },
+        );
+        assert_eq!(chain.deed(deed_pda).unwrap().expires, 9_000_000);
+
+        // Unshield clears deed_pda and unlocks transfer.
+        chain.run_authority(
+            auth,
+            &TOKEN_A,
+            AuthorityOp::Unshield {
+                token_id: TOKEN_A,
+                deed_account: deed_pda,
+            },
+        );
+        assert!(!chain.record(&TOKEN_A).unwrap().shielded);
+        assert_eq!(chain.deed(deed_pda), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "linked token must be shielded through its linked authority")]
+    fn direct_shield_on_linked_token_is_refused() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 5_000_000);
+        let deed_pda = chain.register_private_deed(&TOKEN_A, 1, 2);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Shield {
+                token_id: TOKEN_A,
+                deed_account: deed_pda,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "token is shielded; unshield before transfer")]
+    fn authority_transfer_refused_while_shielded() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 5_000_000);
+        let deed_pda = chain.register_private_deed(&TOKEN_A, 1, 2);
+        let auth = Actor::new(RECORD_PDA, REGISTRY);
+        chain.run_authority(
+            auth,
+            &TOKEN_A,
+            AuthorityOp::Shield {
+                token_id: TOKEN_A,
+                deed_account: deed_pda,
+                expires: 5_000_000,
+            },
+        );
+        chain.run_authority(
+            auth,
+            &TOKEN_A,
+            AuthorityOp::Transfer {
+                token_id: TOKEN_A,
+                new_owner: linked_owner_tag(&SLOT_A, &BOB),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "deed must be a private PDA")]
+    fn shield_refuses_public_pda_as_deed_account() {
+        let mut chain = Chain::default();
+        chain.mint(TOKEN_A, ALICE, b"{}");
+        let public_deed = AccountId::for_public_pda(&PROGRAM, &deed_seed(&TOKEN_A));
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Shield {
+                token_id: TOKEN_A,
+                deed_account: public_deed,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "ReadState requires a sender to reply to")]
+    fn read_state_from_root_is_refused() {
+        let mut chain = Chain::default();
+        let to = Actor::new(token_address(&PROGRAM, &TOKEN_A), PROGRAM);
+        chain.execute(None, to, BTreeSet::new(), &Message::ReadState);
+    }
+
+    #[test]
+    fn require_holder_checks_owner_and_expiry_window() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 5_000_000);
+        let to = Actor::new(token_address(&PROGRAM, &TOKEN_A), PROGRAM);
+        let now = 1_000_000;
+        chain.execute(
+            None,
+            to,
+            BTreeSet::new(),
+            &Message::RequireHolder {
+                tag: linked_owner_tag(&SLOT_A, &ALICE),
+                now: Some(now),
+            },
+        );
+        assert_eq!(chain.last_validity.timestamps.start(), Some(now));
+        assert_eq!(
+            chain.last_validity.timestamps.end(),
+            Some(now + TIME_WINDOW_MS)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "token has expired")]
+    fn require_holder_rejects_expired_token() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.mint_linked(TOKEN_A, ALICE, top_level_link(), 1_000);
+        let to = Actor::new(token_address(&PROGRAM, &TOKEN_A), PROGRAM);
+        chain.execute(
+            None,
+            to,
+            BTreeSet::new(),
+            &Message::RequireHolder {
+                tag: linked_owner_tag(&SLOT_A, &ALICE),
+                now: Some(1_000),
+            },
+        );
+    }
+
+    // ---- Exact Borsh encoding vectors ----
+
+    #[test]
+    fn borsh_vector_name_target_and_linked_authority() {
+        let top = NameTarget::TopLevel { slot_id: [0x11; 32] };
+        let expected_top: Vec<u8> = [&[0x00][..], &[0x11; 32]].concat();
+        assert_eq!(to_bytes(&top), expected_top);
+        assert_eq!(borsh::from_slice::<NameTarget>(&expected_top).unwrap(), top);
+
+        let sub = NameTarget::Subname {
+            parent_id: [0x11; 32],
+            sub_id: [0x22; 32],
+        };
+        let expected_sub: Vec<u8> = [&[0x01][..], &[0x11; 32], &[0x22; 32]].concat();
+        assert_eq!(to_bytes(&sub), expected_sub);
+        assert_eq!(borsh::from_slice::<NameTarget>(&expected_sub).unwrap(), sub);
+
+        let linked = LinkedAuthority {
+            program: AccountId::new([0x09; 32]),
+            target: [0x11; 32],
+            record_actor: AccountId::new([0x41; 32]),
+            name_target: top,
+        };
+        let expected_linked: Vec<u8> = [
+            &[0x09; 32][..],
+            &[0x11; 32],
+            &[0x41; 32],
+            &expected_top,
+        ]
+        .concat();
+        assert_eq!(to_bytes(&linked), expected_linked);
+        assert_eq!(
+            borsh::from_slice::<LinkedAuthority>(&expected_linked).unwrap(),
+            linked
+        );
+    }
+
+    #[test]
+    fn borsh_vector_nft_record_and_private_deed() {
+        let linked = LinkedAuthority {
+            program: AccountId::new([0x09; 32]),
+            target: [0x11; 32],
+            record_actor: AccountId::new([0x41; 32]),
+            name_target: NameTarget::TopLevel { slot_id: [0x11; 32] },
+        };
+        let expires: u64 = 0x0102_0304_0506_0708;
+        let rec = NftRecord {
+            version: 3,
+            token_id: [0xAA; 32],
+            owner: [0xBB; 32],
+            collection: Some(([0xCC; 32], 0)),
+            content: b"{}".to_vec(),
+            sealed: vec![],
+            linked: Some(linked.clone()),
+            shielded: false,
+            expires,
+            frozen: false,
+        };
+        let expected_rec: Vec<u8> = [
+            &[0x03][..],                        // version = 3
+            &[0xAA; 32],                        // token_id
+            &[0xBB; 32],                        // owner
+            &[0x01],                            // collection = Some
+            &[0xCC; 32],                        // collection_id
+            &[0x00, 0x00, 0x00, 0x00],          // serial = 0
+            &[0x02, 0x00, 0x00, 0x00],          // content len = 2
+            b"{}",                              // content
+            &[0x00, 0x00, 0x00, 0x00],          // sealed len = 0
+            &[0x01],                            // linked = Some
+            &to_bytes(&linked),                 // LinkedAuthority (129 bytes)
+            &[0x00],                            // shielded = false
+            &[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01], // expires LE
+            &[0x00],                            // frozen = false
+        ]
+        .concat();
+        assert_eq!(to_bytes(&rec), expected_rec);
+        assert_eq!(borsh::from_slice::<NftRecord>(&expected_rec).unwrap(), rec);
+
+        let deed = PrivateDeed {
+            version: 3,
+            collection_id: [0xCC; 32],
+            token_id: [0xAA; 32],
+            expires,
+        };
+        let expected_deed: Vec<u8> = [
+            &[0x03][..],
+            &[0xCC; 32],
+            &[0xAA; 32],
+            &[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01],
+        ]
+        .concat();
+        assert_eq!(expected_deed.len(), 73);
+        assert_eq!(to_bytes(&deed), expected_deed);
+        assert_eq!(
+            borsh::from_slice::<PrivateDeed>(&expected_deed).unwrap(),
+            deed
+        );
+    }
+
+    #[test]
+    fn borsh_vector_registry_transfer_hook() {
+        let hook = RegistryTransferHook {
+            target: NameTarget::TopLevel { slot_id: [0x11; 32] },
+            token_id: [0xAA; 32],
+            expected_old_owner: [0x10; 32],
+            new_owner: [0x20; 32],
+            now: 1_000,
+        };
+        let expected: Vec<u8> = [
+            &[0x03][..],                                       // names_core::Message::NftTransferHook (variant 3)
+            &[0x00],                                           // NameTarget::TopLevel
+            &[0x11; 32],                                       // slot_id
+            &[0xAA; 32],                                       // token_id
+            &[0x10; 32],                                       // expected_old_owner
+            &[0x20; 32],                                       // new_owner
+            &[0xE8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // now = 1000 LE
+        ]
+        .concat();
+        assert_eq!(expected.len(), 138);
+        assert_eq!(to_bytes(&hook), expected);
+        assert_eq!(
+            borsh::from_slice::<RegistryTransferHook>(&expected).unwrap(),
+            hook
+        );
+    }
+
+    #[test]
+    fn borsh_vector_authority_sync_and_read_messages() {
+        // Message::AuthoritySync(AuthorityOp::Mint) => 0x02 || 0x00 || ...
+        let link = LinkedAuthority {
+            program: AccountId::new([0x09; 32]),
+            target: [0x11; 32],
+            record_actor: AccountId::new([0x41; 32]),
+            name_target: NameTarget::TopLevel { slot_id: [0x11; 32] },
+        };
+        let mint = Message::AuthoritySync(AuthorityOp::Mint {
+            token_id: [0xAA; 32],
+            owner: [0xBB; 32],
+            linked: link.clone(),
+            collection: Some(([0xCC; 32], 0)),
+            content: b"{}".to_vec(),
+            expires: 1_000,
+        });
+        let expected_mint: Vec<u8> = [
+            &[0x02, 0x00][..],                                 // Message::AuthoritySync + AuthorityOp::Mint
+            &[0xAA; 32],                                       // token_id
+            &[0xBB; 32],                                       // owner
+            &to_bytes(&link),                                  // LinkedAuthority (129 bytes)
+            &[0x01],                                           // collection = Some
+            &[0xCC; 32],                                       // collection_id
+            &[0x00, 0x00, 0x00, 0x00],                         // serial = 0
+            &[0x02, 0x00, 0x00, 0x00],                         // content len = 2
+            b"{}",                                             // content
+            &[0xE8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // expires = 1000 LE
+        ]
+        .concat();
+        assert_eq!(to_bytes(&mint), expected_mint);
+        assert_eq!(borsh::from_slice::<Message>(&expected_mint).unwrap(), mint);
+
+        // Message::AuthoritySync(AuthorityOp::Transfer) => 0x02 || 0x01 || token_id || new_owner
+        let msg = Message::AuthoritySync(AuthorityOp::Transfer {
+            token_id: [0xAA; 32],
+            new_owner: [0xBB; 32],
+        });
+        let expected: Vec<u8> = [&[0x02, 0x01][..], &[0xAA; 32], &[0xBB; 32]].concat();
+        assert_eq!(to_bytes(&msg), expected);
+        assert_eq!(borsh::from_slice::<Message>(&expected).unwrap(), msg);
+
+        // Message::AuthoritySync(AuthorityOp::Burn) => 0x02 || 0x02 || token_id
+        let burn = Message::AuthoritySync(AuthorityOp::Burn { token_id: [0xAA; 32] });
+        let expected_burn: Vec<u8> = [&[0x02, 0x02][..], &[0xAA; 32]].concat();
+        assert_eq!(to_bytes(&burn), expected_burn);
+
+        // Message::AuthoritySync(AuthorityOp::SetExpiry) => 0x02 || 0x03 || token_id || expires LE
+        let set_exp = Message::AuthoritySync(AuthorityOp::SetExpiry {
+            token_id: [0xAA; 32],
+            expires: 1_000,
+        });
+        let expected_exp: Vec<u8> = [
+            &[0x02, 0x03][..],
+            &[0xAA; 32],
+            &[0xE8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ]
+        .concat();
+        assert_eq!(to_bytes(&set_exp), expected_exp);
+
+        // Message::AuthoritySync(AuthorityOp::Shield) => 0x02 || 0x04 || token_id || deed_account || expires LE
+        let shield = Message::AuthoritySync(AuthorityOp::Shield {
+            token_id: [0xAA; 32],
+            deed_account: AccountId::new([0xDD; 32]),
+            expires: 1_000,
+        });
+        let expected_shield: Vec<u8> = [
+            &[0x02, 0x04][..],
+            &[0xAA; 32],
+            &[0xDD; 32],
+            &[0xE8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ]
+        .concat();
+        assert_eq!(to_bytes(&shield), expected_shield);
+
+        // Message::AuthoritySync(AuthorityOp::Unshield) => 0x02 || 0x05 || token_id || deed_account
+        let unshield = Message::AuthoritySync(AuthorityOp::Unshield {
+            token_id: [0xAA; 32],
+            deed_account: AccountId::new([0xDD; 32]),
+        });
+        let expected_unshield: Vec<u8> =
+            [&[0x02, 0x05][..], &[0xAA; 32], &[0xDD; 32]].concat();
+        assert_eq!(to_bytes(&unshield), expected_unshield);
+
+        // Message::AuthoritySync(AuthorityOp::RefreshDeed) => 0x02 || 0x06 || token_id || deed_account || expires LE
+        let refresh = Message::AuthoritySync(AuthorityOp::RefreshDeed {
+            token_id: [0xAA; 32],
+            deed_account: AccountId::new([0xDD; 32]),
+            expires: 1_000,
+        });
+        let expected_refresh: Vec<u8> = [
+            &[0x02, 0x06][..],
+            &[0xAA; 32],
+            &[0xDD; 32],
+            &[0xE8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ]
+        .concat();
+        assert_eq!(to_bytes(&refresh), expected_refresh);
+
+        // Message::AuthoritySync(AuthorityOp::SetFrozen) => 0x02 || 0x07 || token_id || frozen
+        let freeze = Message::AuthoritySync(AuthorityOp::SetFrozen {
+            token_id: [0xAA; 32],
+            frozen: true,
+        });
+        let expected_freeze: Vec<u8> = [&[0x02, 0x07][..], &[0xAA; 32], &[0x01]].concat();
+        assert_eq!(to_bytes(&freeze), expected_freeze);
+
+        // Message::ReadState => 0x03
+        assert_eq!(to_bytes(&Message::ReadState), vec![0x03]);
+
+        // Message::RequireHolder => 0x04 || tag || Some(1000)
+        let req = Message::RequireHolder {
+            tag: [0xBB; 32],
+            now: Some(1_000),
+        };
+        let expected_req: Vec<u8> = [
+            &[0x04][..],
+            &[0xBB; 32],
+            &[0x01],
+            &[0xE8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ]
+        .concat();
+        assert_eq!(to_bytes(&req), expected_req);
+    }
+
+    #[test]
+    fn borsh_vector_instruction_transfer_linked() {
+        let msg = Message::Instruction(Instruction::Transfer {
+            token_id: [0xAA; 32],
+            new_owner: [0xBB; 32],
+            sealed: None,
+            now: Some(1_000),
+            linked_target: Some([0x11; 32]),
+        });
+        let expected: Vec<u8> = [
+            &[0x00, 0x03][..],                                 // Message::Instruction + Instruction::Transfer
+            &[0xAA; 32],                                       // token_id
+            &[0xBB; 32],                                       // new_owner
+            &[0x00],                                           // sealed = None
+            &[0x01],                                           // now = Some
+            &[0xE8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 1000 LE
+            &[0x01],                                           // linked_target = Some
+            &[0x11; 32],                                       // slot_id
+        ]
+        .concat();
+        assert_eq!(to_bytes(&msg), expected);
+        assert_eq!(borsh::from_slice::<Message>(&expected).unwrap(), msg);
     }
 }

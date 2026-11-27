@@ -1,61 +1,62 @@
-//! `lez-nft`: command-line client for the LEZ NFT program (v2).
+//! `lez-nft`: command-line client for the LEZ NFT program (v3, LEZ v0.4.0).
 //!
 //! Signing goes through the LEZ wallet at `LEE_WALLET_HOME_DIR` (default
 //! `~/.lee/wallet`). A command signed by a private account is proven on this
-//! machine (about 4–5 minutes) and the chain never learns the account; a public
-//! one is sent as is. `lez-nft wallet` is the wallet's own command line, built in.
+//! machine and the chain never learns the account; a public one is sent as is.
+//! `lez-nft wallet` is the wallet's own command line, built in.
 //!
 //! With `--json`, progress goes to stderr and the result is one JSON object on
-//! stdout, for the Basecamp module.
+//! stdout, for the standalone NFT module.
 //!
 //! Sealed (encrypted) tokens: the content key is wrapped for each reader with
 //! ML-KEM-768 to their private account's viewing key, the same KEM the wallet
 //! uses for notes. Content and image are AES-256-GCM under that key.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce, aead::Aead as _};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
-use lee::{privacy_preserving_transaction::circuit::ProgramWithDependencies, program::Program};
+use common::transaction::LeeTransaction;
+use lee::{
+    privacy_preserving_transaction::circuit::{Dependency, ProgramCatalog, ProgramKind},
+    program::Program,
+};
 use lee_core::{
-    EphemeralPublicKey, Identifier, NullifierPublicKey, SharedSecretKey,
-    account::{AccountId, ProgramShardSelector},
+    EphemeralPublicKey, NullifierPublicKey, PrivateAccountKind, SharedSecretKey,
+    account::{Account, AccountId, Actor},
     encryption::ViewingPublicKey,
-    PrivateAccountKind,
-    account::ShardData,
-    from_frame,
-    program::{
-        AccountMeta, ApplyInput, GuestOutput, MAX_PROGRAM_SEGMENTS, PROGRAM_LOADER_ACCOUNT_ID, PlanInput, ProgramHeader,
-        ProgramSegment,
-    },
+    execution_state::BoundaryStep,
+    program::PdaSeed,
 };
-use risc0_zkvm::{ExecutorEnv, ExecutorEnvBuilder, default_executor};
 use lez_nft_core::{
-    CollectionId, CollectionRecord, Effect, Instruction, NftRecord, Payee, TokenId, collection_address, owner_tag,
-    serial_token_id, token_address,
+    AuthorityOp, AuthorizedProgram, CollectionId, CollectionRecord, Effect, Instruction,
+    LinkedAuthority, Message, NameTarget, NftRecord, Payee, TokenId, collection_address,
+    collection_seed, config_address, config_seed, deed_address, deed_seed, linked_owner_tag,
+    owner_tag, record_owner_tag, serial_token_id, token_address, token_seed,
 };
+use sequencer_service_rpc::SequencerClient;
 use serde_json::{Value, json};
 use wallet::{
-    AccDecodeData, AccountIdentity, WalletCore,
+    AccountIdentity, AccountMention, AsyncDelivery, WalletCore, WalletSequencerClient as _,
     config::{SequencerConnectionData, WalletConfigOverrides},
-    helperfunctions::{fetch_config_path, fetch_persistent_storage_path},
-    program_facades::native_token_transfer::NativeTokenTransfer,
+    program_facades::{
+        CreditDelivery, native_token_transfer::NativeTokenTransfer, program_loader::ProgramLoader,
+    },
+    utils::{fetch_config_path, fetch_persistent_storage_path, read_password},
 };
 
-/// Program v2 on the public LEZ testnet.
+/// Program v3 placeholder (set `LEZ_NFT_PROGRAM` or `--program` after deploying v3 on LEZ v0.4.0).
 const PROGRAM_ID: &str = "9W9huNeAds11pdGpMijrdhTkSQ8upNudRnrZJbNNWfoW";
-/// The block v2 was deployed in: scans start here.
-const DEPLOY_BLOCK: u64 = 61_940;
+/// First block to scan for v3 deployments (override via `LEZ_NFT_DEPLOY_BLOCK`).
+const DEPLOY_BLOCK: u64 = 1;
 const DEFAULT_RPC: &str = "https://testnet.lez.logos.co";
-const RECEIVE_PREFIX: &str = "lez-nft-recv:";
+const RECEIVE_PREFIX_V3: &str = "lez-nft-recv3:";
 const NONCE_LEN: usize = 12;
-/// The least gas limit a public call is sent with. The whole limit is held from the
-/// payer while it runs, so it is sized from a run of the program (1.5x its cycles).
-const MIN_GAS_LIMIT: u64 = 30_000;
-/// A native transfer meters no cycles; only its bytes are billed, outside this.
-const NATIVE_TRANSFER_GAS_LIMIT: u64 = 1_000;
+const CHECKSUM_LEN: usize = 4;
 
 static JSON: AtomicBool = AtomicBool::new(false);
 
@@ -67,7 +68,7 @@ macro_rules! say {
 }
 
 #[derive(Parser)]
-#[command(name = "lez-nft", about = "Launch, mint, hold and send NFTs on the Logos Execution Zone")]
+#[command(name = "lez-nft", about = "Launch, mint, hold, shield and send NFTs on the Logos Execution Zone (v3)")]
 struct Cli {
     /// Program account ID.
     #[arg(long, env = "LEZ_NFT_PROGRAM", default_value = PROGRAM_ID, global = true)]
@@ -111,6 +112,19 @@ enum Command {
         /// A private account in the wallet; default the first one (made if none).
         #[arg(long)]
         account: Option<String>,
+    },
+
+    /// Initialize or update program config (authorized linked authorities such as LNS).
+    Configure {
+        /// Admin account (must sign on initial configure).
+        #[arg(long, default_value = "public", help = FROM_HELP)]
+        from: String,
+        /// Optional new admin account (defaults to signer).
+        #[arg(long)]
+        admin: Option<String>,
+        /// Authorized linking program IDs (`<program_id>` or `<program_id>:<collection_id_hex>`).
+        #[arg(long = "authority")]
+        authorities: Vec<String>,
     },
 
     /// Open a collection for sale.
@@ -206,21 +220,43 @@ enum Command {
     },
 
     /// Give a token away. A sealed token is resealed to the new owner, who must
-    /// be given as a receive code.
+    /// be given as a receive code. For a linked LNS token, pass any extra registry
+    /// PDAs required by `NftTransferHook` via `--registry-actor`.
     Transfer {
         #[arg(long, value_parser = parse_hex32)]
         token_id: [u8; 32],
         #[arg(long)]
         to: String,
+        /// Extra public registry actor accounts to declare (e.g. settings, page, market bucket).
+        #[arg(long = "registry-actor")]
+        registry_actors: Vec<AccountId>,
         /// Send to an address even if nothing shows it is real.
         #[arg(long)]
         force: bool,
     },
 
-    /// Destroy a token.
+    /// Destroy an unlinked token.
     Burn {
         #[arg(long, value_parser = parse_hex32)]
         token_id: [u8; 32],
+    },
+
+    /// Shield an unlinked token into a private LP-0001 deed PDA.
+    ShieldDeed {
+        #[arg(long, value_parser = parse_hex32)]
+        token_id: [u8; 32],
+        /// Private account in this wallet whose keys derive the deed PDA (defaults to holder if private, else first private account).
+        #[arg(long)]
+        deed_owner: Option<String>,
+    },
+
+    /// Unshield an unlinked token from its private LP-0001 deed PDA.
+    UnshieldDeed {
+        #[arg(long, value_parser = parse_hex32)]
+        token_id: [u8; 32],
+        /// Private account in this wallet whose keys derive the deed PDA (defaults to holder if private, else first private account).
+        #[arg(long)]
+        deed_owner: Option<String>,
     },
 
     /// Every token this wallet holds, found by scanning the program's history.
@@ -249,6 +285,22 @@ fn parse_account(s: &str) -> Result<AccountId> {
     bare.parse::<AccountId>().map_err(|e| anyhow!("{s} is not an account: {e}"))
 }
 
+fn parse_authority(s: &str) -> Result<AuthorizedProgram> {
+    if let Some((prog, cid_hex)) = s.split_once(':') {
+        let program = parse_account(prog)?;
+        let cid = parse_hex32(cid_hex).map_err(|e| anyhow!("invalid collection id: {e}"))?;
+        Ok(AuthorizedProgram {
+            program,
+            collection_id: Some(cid),
+        })
+    } else {
+        Ok(AuthorizedProgram {
+            program: parse_account(s)?,
+            collection_id: None,
+        })
+    }
+}
+
 fn read_arg(value: &str) -> Result<Vec<u8>> {
     match value.strip_prefix('@') {
         Some(path) => std::fs::read(path).with_context(|| format!("reading {path}")),
@@ -262,65 +314,69 @@ fn random32() -> [u8; 32] {
     bytes
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after UNIX_EPOCH")
+        .as_millis()
+        .try_into()
+        .expect("timestamp fits u64")
+}
+
 // ---------------------------------------------------------------- recipients
 
-/// Who a token goes to: an account, and for a receive code also its viewing
-/// key, so sealed content can be opened.
+/// Who a token goes to: an account, and for a receive code also its receiving
+/// keys, so sealed content can be opened and private payments routed.
 struct Recipient {
     account: AccountId,
     vpk: Option<ViewingPublicKey>,
     npk: Option<NullifierPublicKey>,
 }
 
-/// Receive codes carry a 4-byte checksum, so a code cut short or mistyped on
-/// paste is refused instead of naming somebody else. Codes with the older
-/// prefix (no checksum) are still read.
-const RECEIVE_PREFIX_V2: &str = "lez-nft-recv2:";
-const CHECKSUM_LEN: usize = 4;
-
 fn receive_checksum(payload: &[u8]) -> [u8; CHECKSUM_LEN] {
     use sha2::Digest as _;
-    let hash = sha2::Sha256::new().chain_update(RECEIVE_PREFIX_V2.as_bytes()).chain_update(payload).finalize();
+    let hash = sha2::Sha256::new()
+        .chain_update(RECEIVE_PREFIX_V3.as_bytes())
+        .chain_update(payload)
+        .finalize();
     hash[..CHECKSUM_LEN].try_into().expect("4 bytes")
 }
 
-fn receive_code(npk: &NullifierPublicKey, identifier: &Identifier, vpk: &ViewingPublicKey) -> String {
-    let mut bytes = Vec::with_capacity(64 + vpk.to_bytes().len() + CHECKSUM_LEN);
+fn receive_code(npk: &NullifierPublicKey, vpk: &ViewingPublicKey) -> String {
+    let mut bytes = Vec::with_capacity(32 + vpk.to_bytes().len() + CHECKSUM_LEN);
     bytes.extend_from_slice(&npk.0);
-    bytes.extend_from_slice(identifier.value());
     bytes.extend_from_slice(vpk.to_bytes());
     let checksum = receive_checksum(&bytes);
     bytes.extend_from_slice(&checksum);
-    format!("{RECEIVE_PREFIX_V2}{}", bs58::encode(bytes).into_string())
+    format!("{RECEIVE_PREFIX_V3}{}", bs58::encode(bytes).into_string())
 }
 
 fn parse_recipient(s: &str) -> Result<Recipient> {
     let s = s.trim();
-    let bytes = if let Some(code) = s.strip_prefix(RECEIVE_PREFIX_V2) {
+    if let Some(code) = s.strip_prefix(RECEIVE_PREFIX_V3) {
         let mut bytes = bs58::decode(code).into_vec().context("the receive code is not base58")?;
-        if bytes.len() <= 64 + CHECKSUM_LEN {
+        if bytes.len() <= 32 + CHECKSUM_LEN {
             bail!("the receive code is too short; copy all of it");
         }
         let checksum = bytes.split_off(bytes.len() - CHECKSUM_LEN);
         if checksum != receive_checksum(&bytes) {
             bail!("the receive code is damaged (its checksum does not match); copy it again");
         }
-        bytes
-    } else if let Some(code) = s.strip_prefix(RECEIVE_PREFIX) {
-        let bytes = bs58::decode(code).into_vec().context("the receive code is not base58")?;
-        if bytes.len() <= 64 {
-            bail!("the receive code is too short");
-        }
-        bytes
-    } else {
-        return Ok(Recipient { account: parse_account(s)?, vpk: None, npk: None });
-    };
-    let npk = NullifierPublicKey(bytes[..32].try_into().expect("32 bytes"));
-    let identifier = Identifier::new(bytes[32..64].try_into().expect("32 bytes"));
-    let vpk = ViewingPublicKey::from_bytes(bytes[64..].to_vec())
-        .map_err(|e| anyhow!("the receive code's viewing key does not decode: {e:?}"))?;
-    let account = AccountId::for_regular_private_account(&npk, &vpk, identifier);
-    Ok(Recipient { account, vpk: Some(vpk), npk: Some(npk) })
+        let npk = NullifierPublicKey(bytes[..32].try_into().expect("32 bytes"));
+        let vpk = ViewingPublicKey::from_bytes(bytes[32..].to_vec())
+            .map_err(|e| anyhow!("the receive code's viewing key does not decode: {e:?}"))?;
+        let account = AccountId::for_regular_private_account(&npk, &vpk);
+        return Ok(Recipient {
+            account,
+            vpk: Some(vpk),
+            npk: Some(npk),
+        });
+    }
+    Ok(Recipient {
+        account: parse_account(s)?,
+        vpk: None,
+        npk: None,
+    })
 }
 
 // ---------------------------------------------------------------- sealing
@@ -341,7 +397,10 @@ struct Wrap {
 
 fn wrap_cipher(secret: &SharedSecretKey) -> Aes256Gcm {
     use sha2::Digest as _;
-    let key = sha2::Sha256::new().chain_update(b"lez-nft/v2/wrap").chain_update(secret.0).finalize();
+    let key = sha2::Sha256::new()
+        .chain_update(b"lez-nft/v3/wrap")
+        .chain_update(secret.0)
+        .finalize();
     Aes256Gcm::new(&key)
 }
 
@@ -351,7 +410,9 @@ fn seal_key(key: &[u8; 32], readers: &[&ViewingPublicKey]) -> Vec<u8> {
         .map(|vpk| {
             let (secret, kem) = SharedSecretKey::encapsulate(vpk);
             // Each shared secret is fresh, so a fixed nonce is never reused.
-            let key = wrap_cipher(&secret).encrypt(&Nonce::default(), key.as_slice()).expect("AES-GCM encrypts");
+            let key = wrap_cipher(&secret)
+                .encrypt(&Nonce::default(), key.as_slice())
+                .expect("AES-GCM encrypts");
             Wrap { kem: kem.0, key }
         })
         .collect();
@@ -362,7 +423,11 @@ fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).expect("the OS gives random bytes");
     let mut out = nonce.to_vec();
-    out.extend(Aes256Gcm::new(key.into()).encrypt(&nonce.into(), plaintext).expect("AES-GCM encrypts"));
+    out.extend(
+        Aes256Gcm::new(key.into())
+            .encrypt(&nonce.into(), plaintext)
+            .expect("AES-GCM encrypts"),
+    );
     out
 }
 
@@ -378,37 +443,13 @@ fn decrypt(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>> {
 
 // ---------------------------------------------------------------- the client
 
-/// One account a transaction mentions: whether it signs, and whether it is
-/// used for its native balance (a payment) rather than the program's shard.
-#[derive(Clone)]
-struct Row {
-    account: AccountId,
-    signs: bool,
-    native: bool,
-    /// Someone else's private account, known by its keys: a private payee's new
-    /// account, which this transaction makes.
-    foreign: Option<(NullifierPublicKey, ViewingPublicKey, Identifier)>,
-}
-
-const fn row(account: AccountId, signs: bool) -> Row {
-    Row { account, signs, native: false, foreign: None }
-}
-
-const fn native_row(account: AccountId, signs: bool) -> Row {
-    Row { account, signs, native: true, foreign: None }
-}
-
 struct Client {
-    wallet: WalletCore,
+    wallet: WalletCore<SequencerClient>,
     program: AccountId,
     /// Held while a command that saves the wallet runs (see `lock_wallet`).
     _lock: Option<std::fs::File>,
 }
 
-/// Takes the wallet's lock, waiting for any other `lez-nft` that holds it. The wallet
-/// saves its whole file at once and doesn't merge, so two commands that both save
-/// would each write over the other's changes, and a private account's lost note
-/// would make its next transaction fail.
 fn lock_wallet() -> Result<std::fs::File> {
     use std::os::fd::AsRawFd as _;
     let path = fetch_persistent_storage_path()?.with_file_name("lez-nft.lock");
@@ -432,17 +473,21 @@ fn lock_wallet() -> Result<std::fs::File> {
 }
 
 impl Client {
-    /// Opens the wallet. `writes` takes its lock first, for a command that saves it;
-    /// a read takes no lock, and retries if it catches the file mid-save.
     async fn open(rpc: &str, program: AccountId, writes: bool) -> Result<Self> {
         write_default_wallet_files()?;
         let lock = if writes { Some(lock_wallet()?) } else { None };
         let config_path = fetch_config_path()?;
         let storage_path = fetch_persistent_storage_path()?;
         let wallet = if storage_path.exists() {
+            let password = read_password(&storage_path)?;
             let mut tries = 0;
             loop {
-                match WalletCore::new_update_chain(config_path.clone(), storage_path.clone(), Some(overrides(rpc)?)) {
+                match WalletCore::new_update_chain(
+                    config_path.clone(),
+                    storage_path.clone(),
+                    Some(overrides(rpc)?),
+                    &password,
+                ) {
                     Ok(wallet) => break wallet,
                     Err(error) if !writes && tries < 20 => {
                         tries += 1;
@@ -455,32 +500,45 @@ impl Client {
         } else {
             let (mut wallet, mnemonic) =
                 WalletCore::new_init_storage(config_path, storage_path, Some(overrides(rpc)?), "")?;
-            say!("Created a new wallet. Its recovery phrase, the only way to get it back:\n\n  {mnemonic}\n");
-            // A new wallet has nothing in the chain's past, so it starts at today's
-            // height instead of reading every block since the first.
-            let latest = wallet.get_last_block_id().await.context("cannot read the chain's height")?;
-            wallet.storage_mut().set_last_synced_block(latest);
+            say!(
+                "Created a new wallet. Its recovery phrase, the only way to get it back:\n\n  {mnemonic}\n"
+            );
+            wallet
+                .start_at_chain_tip()
+                .await
+                .context("cannot read the chain's height")?;
             quietly(|| wallet.store_persistent_data())?;
             wallet
         };
-        Ok(Self { wallet, program, _lock: lock })
+        Ok(Self {
+            wallet,
+            program,
+            _lock: lock,
+        })
     }
 
     fn public_accounts(&self) -> Vec<AccountId> {
-        self.wallet.storage().key_chain().public_account_ids().map(|(id, _)| id).collect()
+        self.wallet
+            .storage()
+            .key_chain()
+            .public_account_ids()
+            .map(|(id, _)| id)
+            .collect()
     }
 
     fn private_accounts(&self) -> Vec<AccountId> {
-        self.wallet.storage().key_chain().private_account_ids().map(|(id, _)| id).collect()
+        self.wallet
+            .storage()
+            .key_chain()
+            .private_account_ids()
+            .map(|(id, _)| id)
+            .collect()
     }
 
     fn is_private(&self, account: AccountId) -> bool {
         self.wallet.resolve_private_account(account).is_some()
     }
 
-    /// The public account with the most funds, which pays fees; the first one if none
-    /// is funded. A wallet can hold unfunded public accounts (a program's deploy
-    /// accounts, say), and an unfunded signer can't pay the fee.
     async fn funded_public(&self) -> Result<AccountId> {
         let accounts = self.public_accounts();
         let mut best: Option<(AccountId, u128)> = None;
@@ -494,8 +552,6 @@ impl Client {
             .ok_or_else(|| anyhow!("this wallet has no public account; make one with `lez-nft setup`"))
     }
 
-    /// `public` (the best-funded public account), `private` (the first private
-    /// account, made if there is none) or an account the wallet holds.
     async fn signer(&mut self, from: &str) -> Result<AccountId> {
         match from {
             "public" => self.funded_public().await,
@@ -514,6 +570,12 @@ impl Client {
         }
     }
 
+    fn signer_identity(&self, account: AccountId) -> AccountIdentity {
+        self.wallet
+            .resolve_private_account(account)
+            .unwrap_or(AccountIdentity::Public(account))
+    }
+
     fn new_private_account(&mut self) -> Result<AccountId> {
         let (account, _) = self.wallet.create_new_account_private(None);
         quietly(|| self.wallet.store_persistent_data())?;
@@ -521,45 +583,44 @@ impl Client {
         Ok(account)
     }
 
-    /// The viewing key of one of the wallet's private accounts.
     fn own_vpk(&self, account: AccountId) -> Option<ViewingPublicKey> {
         let found = self.wallet.storage().key_chain().private_account(account)?;
         Some(found.key_chain.viewing_public_key.clone())
     }
 
-    /// The receiving keys of one of the wallet's private accounts, as a payee.
-    fn own_payee(&self, account: AccountId) -> Result<Payee> {
+    fn own_keys(&self, account: AccountId) -> Result<(NullifierPublicKey, ViewingPublicKey)> {
         let found = self
             .wallet
             .storage()
             .key_chain()
             .private_account(account)
             .ok_or_else(|| anyhow!("Private/{account} is not a private account of this wallet"))?;
+        Ok((
+            found.key_chain.nullifier_public_key,
+            found.key_chain.viewing_public_key.clone(),
+        ))
+    }
+
+    fn own_payee(&self, account: AccountId) -> Result<Payee> {
+        let (npk, vpk) = self.own_keys(account)?;
         Ok(Payee::Private {
-            npk: found.key_chain.nullifier_public_key.0,
-            vpk: found.key_chain.viewing_public_key.to_bytes().to_vec(),
+            npk: npk.0,
+            vpk: vpk.to_bytes().to_vec(),
         })
     }
 
     fn own_receive_code(&self, account: AccountId) -> Result<String> {
-        let found = self
-            .wallet
-            .storage()
-            .key_chain()
-            .private_account(account)
-            .ok_or_else(|| anyhow!("Private/{account} is not a private account of this wallet"))?;
-        let keys = found.key_chain;
-        Ok(receive_code(&keys.nullifier_public_key, &found.kind.identifier(), &keys.viewing_public_key))
+        let (npk, vpk) = self.own_keys(account)?;
+        Ok(receive_code(&npk, &vpk))
     }
 
-    /// The content key of a sealed token, if one of this wallet's private
-    /// accounts can open it.
     fn open_key(&self, sealed: &[u8]) -> Option<[u8; 32]> {
         let sealed: Sealed = borsh::from_slice(sealed).ok()?;
         for found in self.wallet.storage().key_chain().private_accounts() {
             let vsk = &found.key_chain.private_key_holder.viewing_secret_key;
             for wrap in &sealed.wraps {
-                let Some(secret) = SharedSecretKey::decapsulate(&EphemeralPublicKey(wrap.kem.clone()), &vsk.d, &vsk.z)
+                let Some(secret) =
+                    SharedSecretKey::decapsulate(&EphemeralPublicKey(wrap.kem.clone()), &vsk.d, &vsk.z)
                 else {
                     continue;
                 };
@@ -573,11 +634,6 @@ impl Client {
         None
     }
 
-    /// Refuses a bare account that nothing shows is real, since a mistyped
-    /// address can't be told from a real one and whatever goes there is lost.
-    /// A receive code (checked by its checksum) or one of this wallet's own
-    /// accounts passes; so does a public account that has a balance or has
-    /// sent a transaction. `force` skips the check.
     async fn check_recipient(&self, recipient: &Recipient, force: bool) -> Result<()> {
         if force || recipient.vpk.is_some() {
             return Ok(());
@@ -586,8 +642,16 @@ impl Client {
         if self.public_accounts().contains(&account) || self.is_private(account) {
             return Ok(());
         }
-        let balance = self.wallet.get_account_balance(account).await.context("failed to read the account from the sequencer")?;
-        let nonces = self.wallet.get_accounts_nonces(&[account]).await.context("failed to read the account from the sequencer")?;
+        let balance = self
+            .wallet
+            .get_account_balance(account)
+            .await
+            .context("failed to read the account from the sequencer")?;
+        let nonces = self
+            .wallet
+            .get_accounts_nonces(&[account])
+            .await
+            .context("failed to read the account from the sequencer")?;
         let used = balance > 0 || nonces.first().is_some_and(|nonce| *nonce != Default::default());
         if !used {
             bail!(
@@ -598,248 +662,135 @@ impl Client {
         Ok(())
     }
 
-    async fn shard(&self, account: AccountId) -> Result<Vec<u8>> {
+    async fn actor_state(&self, account: AccountId) -> Result<Vec<u8>> {
         let view = self
             .wallet
-            .get_account_view(ProgramShardSelector::new(account, self.program))
+            .get_account_view(Actor::new(account, self.program))
             .await
             .context("failed to read the account from the sequencer")?;
-        Ok(view.data.shard(self.program).to_vec())
+        Ok(view
+            .map(|acc| acc.data.actor_state(self.program).to_vec())
+            .unwrap_or_default())
     }
 
     async fn token(&self, token_id: &TokenId) -> Result<Option<NftRecord>> {
-        let bytes = self.shard(token_address(&self.program, token_id)).await?;
+        let bytes = self.actor_state(token_address(&self.program, token_id)).await?;
         if bytes.is_empty() {
             return Ok(None);
         }
-        Ok(Some(borsh::from_slice(&bytes).context("the token account does not hold a token")?))
+        Ok(Some(
+            borsh::from_slice(&bytes).context("the token account does not hold a token")?,
+        ))
     }
 
     async fn collection(&self, id: &CollectionId) -> Result<Option<CollectionRecord>> {
-        let bytes = self.shard(collection_address(&self.program, id)).await?;
+        let bytes = self
+            .actor_state(collection_address(&self.program, id))
+            .await?;
         if bytes.is_empty() {
             return Ok(None);
         }
-        Ok(Some(borsh::from_slice(&bytes).context("the collection account does not hold a collection")?))
+        Ok(Some(
+            borsh::from_slice(&bytes).context("the collection account does not hold a collection")?,
+        ))
     }
 
-    /// The wallet's account whose tag owns `record`, if any.
     fn holder(&self, record: &NftRecord) -> Option<AccountId> {
         self.public_accounts()
             .into_iter()
             .chain(self.private_accounts())
-            .find(|account| owner_tag(&record.token_id, account) == record.owner)
+            .find(|account| record_owner_tag(record, account) == record.owner)
     }
 
     // ------------------------------------------------------------ sending
 
-    /// The program's bytecode, read from the chain (cached beside the wallet), which a
-    /// private signer's proof runs. `LEZ_NFT_PROGRAM_ELF` overrides it with a file.
-    async fn program_binary(&self) -> Result<Program> {
-        if let Some(path) = std::env::var_os("LEZ_NFT_PROGRAM_ELF") {
-            let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", PathBuf::from(path).display()))?;
-            return Program::new(bytes.into()).map_err(|e| anyhow!("the program's bytecode does not load: {e}"));
-        }
-        let header = ProgramHeader::from_bytes(&self.loader_shard(self.program).await?)
-            .ok_or_else(|| anyhow!("{} is not a deployed program", self.program))?;
-        let cache = fetch_persistent_storage_path()?.with_file_name(format!("lez-nft-{}.bin", self.program));
-        if let Ok(bytes) = std::fs::read(&cache) {
-            if let Ok(program) = Program::new(bytes.into()) {
-                if program.id() == header.image_id {
-                    return Ok(program);
-                }
+    async fn load_program(&self, program_id: AccountId) -> Result<Program> {
+        if program_id == self.program {
+            if let Some(path) = std::env::var_os("LEZ_NFT_PROGRAM_ELF") {
+                let bytes = std::fs::read(&path)
+                    .with_context(|| format!("cannot read {}", PathBuf::from(path).display()))?;
+                return Program::new(bytes.into())
+                    .map_err(|e| anyhow!("the program's bytecode does not load: {e}"));
             }
         }
-        say!("reading the program's bytecode from the chain");
-        let mut user_elf = Vec::new();
-        let mut next = Some(header.program_first_segment);
-        for _ in 0..MAX_PROGRAM_SEGMENTS {
-            let Some(segment) = next else { break };
-            let segment = ProgramSegment::from_bytes(&self.loader_shard(segment).await?)
-                .ok_or_else(|| anyhow!("program segment {segment} does not decode"))?;
-            user_elf.extend_from_slice(&segment.bytecode);
-            next = segment.next_segment;
-        }
-        // The loader stores only the user ELF; every LEZ program runs on the same kernel.
-        let bytes = risc0_binfmt::ProgramBinary::new(&user_elf, risc0_zkos_v1compat::V1COMPAT_ELF).encode();
-        let program = Program::new(bytes.clone().into()).map_err(|e| anyhow!("the program's bytecode does not load: {e}"))?;
-        if program.id() != header.image_id {
-            bail!("the bytecode read from the chain does not match the program's image ID");
-        }
-        std::fs::write(&cache, &bytes).ok();
-        Ok(program)
-    }
-
-    async fn loader_shard(&self, account: AccountId) -> Result<Vec<u8>> {
-        let view = self
-            .wallet
-            .get_account_view(ProgramShardSelector::new(account, PROGRAM_LOADER_ACCOUNT_ID))
+        ProgramLoader(&self.wallet)
+            .program(program_id)
             .await
-            .context("failed to read the program from the sequencer")?;
-        Ok(view.data.shard(PROGRAM_LOADER_ACCOUNT_ID).to_vec())
+            .with_context(|| format!("failed to load program {program_id} from chain"))?
+            .ok_or_else(|| anyhow!("{program_id} is not a deployed program"))
     }
 
-    /// Runs the program's `plan` and `apply` here against the chain's current state,
-    /// returning what each touched account should hold after. A transaction the
-    /// program would refuse fails here, with its reason, before anything is sent.
-    fn plan_input(&self, rows: &[Row], instruction: &Instruction) -> Result<PlanInput> {
-        Ok(PlanInput {
-            self_account_id: self.program,
-            caller_account_id: None,
-            accounts: rows
-                .iter()
-                .map(|row| {
-                    if row.native {
-                        AccountMeta::native_balance(row.account, row.signs)
-                    } else {
-                        AccountMeta::new(row.account, row.signs, self.program)
-                    }
-                })
-                .collect(),
-            instruction_data: borsh::to_vec(instruction)?,
-        })
+    fn pda_mention(&self, seed: PdaSeed) -> AccountMention {
+        AccountIdentity::PublicPda {
+            program: self.program,
+            seed,
+        }
+        .select_program_actor_state(self.program)
+        .without_authorization()
     }
 
-    /// Executor cycles of the call, counted the way the sequencer counts them: one run
-    /// of the program to plan, then one to apply each effect, against current data.
-    async fn cycles(&self, input: &PlanInput) -> Result<u64> {
-        let guest = self.program_binary().await?;
-        let (mut total, journal) = run_guest(&guest, |env| Ok(Program::write_plan_inputs(input, env)?))?;
-        let payload = from_frame(&journal).ok_or_else(|| anyhow!("the plan run left no journal"))?;
-        let GuestOutput::Plan(plan) = borsh::from_slice(payload)? else {
-            bail!("the plan run returned an apply journal");
-        };
-        let mut changed: std::collections::HashMap<ProgramShardSelector, ShardData> = std::collections::HashMap::new();
-        for effect in plan.effects {
-            let pre_data = match changed.get(&effect.selector) {
-                Some(data) => data.clone(),
-                None => ShardData::try_from(self.shard(effect.selector.account_id).await?)?,
-            };
-            let apply = ApplyInput {
-                self_account_id: self.program,
-                selector: effect.selector,
-                pre_data,
-                effect_data: effect.data,
-            };
-            let (cycles, journal) = run_guest(&guest, |env| Ok(Program::write_apply_inputs(&apply, env)?))?;
-            total = total.saturating_add(cycles);
-            let payload = from_frame(&journal).ok_or_else(|| anyhow!("an apply run left no journal"))?;
-            let GuestOutput::Apply(out) = borsh::from_slice(payload)? else {
-                bail!("an apply run returned a plan journal");
-            };
-            if let Some(post) = out.post_data {
-                changed.insert(effect.selector, post);
+    async fn send_message(
+        &mut self,
+        mentions: Vec<AccountMention>,
+        extra_programs: &[AccountId],
+        async_delivery: AsyncDelivery,
+        instruction: &Instruction,
+    ) -> Result<(String, u64)> {
+        let private = mentions.iter().any(|m| m.identity.is_private())
+            || !async_delivery.recoveries.is_empty()
+            || !async_delivery.seals.is_empty();
+        let mut catalog = ProgramCatalog::default();
+        if private {
+            say!("signing privately: proving it on this computer, so the chain never learns the account");
+            let nft_prog = self.load_program(self.program).await?;
+            catalog.programs.insert(
+                self.program,
+                Dependency {
+                    program: nft_prog,
+                    kind: ProgramKind::Disclosed,
+                },
+            );
+            for &extra in extra_programs {
+                if extra != self.program && !catalog.programs.contains_key(&extra) {
+                    let prog = self.load_program(extra).await?;
+                    catalog.programs.insert(
+                        extra,
+                        Dependency {
+                            program: prog,
+                            kind: ProgramKind::Disclosed,
+                        },
+                    );
+                }
             }
         }
-        Ok(total)
-    }
-
-    async fn simulate(&self, rows: &[Row], instruction: &Instruction) -> Result<Vec<(AccountId, Vec<u8>)>> {
-        let input = self.plan_input(rows, instruction)?;
-        let effects = refusal_as_error(|| lez_nft_core::plan(&input, instruction.clone()).output().effects.clone())?;
-        let mut expected = Vec::with_capacity(effects.len());
-        for effect in effects {
-            let account = effect.selector.account_id;
-            let pre = self.shard(account).await?;
-            let decoded: Effect = borsh::from_slice(&effect.data)?;
-            let post = refusal_as_error(|| lez_nft_core::apply(decoded, &pre))?;
-            expected.push((account, post.unwrap_or(pre)));
-        }
-        Ok(expected)
-    }
-
-    /// Sends `instruction` over `rows` and confirms its changes landed: a block includes
-    /// failed transactions too, so the touched accounts are read back. A private signer
-    /// makes it privacy-preserving: the program runs in a proof made here, and the chain
-    /// sees only its effects on public accounts. Returns `(tx, block)`.
-    async fn send(&mut self, rows: &[Row], instruction: &Instruction) -> Result<(String, u64)> {
-        let expected = self.simulate(rows, instruction).await?;
-        let private = rows.iter().any(|row| row.foreign.is_some() || (row.signs && self.is_private(row.account)));
-        let mentions = rows
-            .iter()
-            .map(|row| {
-                let identity = if let Some((npk, vpk, identifier)) = &row.foreign {
-                    AccountIdentity::PrivateForeign {
-                        npk: *npk,
-                        vpk: vpk.clone(),
-                        kind: PrivateAccountKind::Regular(*identifier),
-                    }
-                } else if !row.signs {
-                    AccountIdentity::PublicNoSign(row.account)
-                } else if private && let Some(owned) = self.wallet.resolve_private_account(row.account) {
-                    owned
-                } else {
-                    AccountIdentity::Public(row.account)
-                };
-                if row.native { identity.balance() } else { identity.select_program_shard(self.program) }
-            })
-            .collect();
-        // The private accounts in the order the transaction carries their notes: this
-        // wallet's own signers, whose new notes it records, and foreign ones, skipped.
-        let private_rows: Vec<Option<AccountId>> = rows
-            .iter()
-            .filter_map(|row| {
-                if row.foreign.is_some() {
-                    Some(None)
-                } else if private && row.signs && self.is_private(row.account) {
-                    Some(Some(row.account))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let bytes = borsh::to_vec(instruction)?;
-        let mut secrets = Vec::new();
-        let hash = if private {
-            let program = ProgramWithDependencies::new(self.program_binary().await?, self.program, Default::default());
-            say!("signing privately: proving it on this computer (about 5 minutes), so the chain never learns the account");
-            let (hash, shared) = self
-                .wallet
-                .send_privacy_preserving_tx(mentions, bytes, &program)
-                .await
-                .map_err(|e| anyhow!("the sequencer did not accept the transaction: {e:?}"))?;
-            secrets = shared;
-            hash
-        } else {
-            // The wallet's default limit holds about 128M from the payer while the call
-            // runs; a run of the program here sizes it to what the call needs.
-            let cycles = self.cycles(&self.plan_input(rows, instruction)?).await?;
-            let limit = cycles.saturating_add(cycles.div_ceil(2)).max(MIN_GAS_LIMIT);
-            let saved = self.wallet.config().clone();
-            let mut config = saved.clone();
-            config.gas_limit = limit;
-            self.wallet.set_config(config);
-            let sent = self.wallet.send_pub_tx(mentions, bytes, self.program).await;
-            self.wallet.set_config(saved);
-            sent.map_err(|e| anyhow!("the sequencer did not accept the transaction (gas limit {limit}): {e:?}"))?
-        };
+        let payload = borsh::to_vec(&Message::Instruction(instruction.clone()))?;
+        let (hash, _secrets) = self
+            .wallet
+            .send_tx(mentions, 0, payload, &catalog, None, async_delivery)
+            .await
+            .map_err(|e| anyhow!("the sequencer did not accept the transaction: {e:?}"))?;
         say!("submitted {hash}");
         let (tx, block) = self
             .wallet
             .poll_transaction(hash)
             .await
             .context("the transaction was not included in a block")?;
-        // A private signer spent a note and made a new one: record it, or its next
-        // transaction would spend the old note and be refused.
-        if let common::transaction::LeeTransaction::PrivacyPreserving(tx) = &tx {
-            let decode: Vec<AccDecodeData> = secrets
-                .into_iter()
-                .zip(private_rows)
-                .map(|(secret, account)| match account {
-                    Some(account) => AccDecodeData::Decode(secret, account),
-                    None => AccDecodeData::Skip,
-                })
-                .collect();
-            quietly(|| self.wallet.decode_insert_privacy_preserving_transaction_results(tx, &decode))?;
+        let receipt = self
+            .wallet
+            .client()
+            .get_transaction_receipt(hash)
+            .await
+            .context("failed to read transaction receipt")?
+            .ok_or_else(|| anyhow!("transaction {hash} in block {block} has no receipt"))?;
+        let reverted = !receipt.success;
+        if let LeeTransaction::PrivacyPreserving(pp_tx) = &tx {
+            let key_chain = self.wallet.storage_mut().key_chain_mut();
+            let mut index = key_chain.build_latest_nullifier_index();
+            key_chain.follow_transaction(&pp_tx.message, reverted, false, &mut index);
             quietly(|| self.wallet.store_persistent_data())?;
         }
-        for (account, data) in expected {
-            if self.shard(account).await? != data {
-                bail!(
-                    "transaction {hash} was included in block {block} but did not change {account}; \
-                     it failed on chain or raced with another transaction"
-                );
-            }
+        if reverted {
+            bail!("transaction {hash} reverted in block {block}");
         }
         say!("applied in block {block}");
         Ok((hash.to_string(), block))
@@ -847,58 +798,93 @@ impl Client {
 
     // ------------------------------------------------------------ reading
 
-    /// A token as JSON for people and apps: its collection's content for a
-    /// collection token, and sealed content opened if this wallet can.
     async fn describe(&self, record: &NftRecord) -> Result<Value> {
         let holder = self.holder(record);
         let (content, collection) = match record.collection {
             Some((id, serial)) => {
-                let collection = self.collection(&id).await?;
-                let content = collection.map(|c| c.content).unwrap_or_default();
+                let content = if !record.content.is_empty() {
+                    record.content.clone()
+                } else {
+                    self.collection(&id).await?.map(|c| c.content).unwrap_or_default()
+                };
                 (content, json!({ "id": hex::encode(id), "serial": serial }))
             }
             None => (record.content.clone(), Value::Null),
         };
         let sealed = !record.sealed.is_empty();
         let opened = if sealed {
-            self.open_key(&record.sealed).and_then(|key| decrypt(&key, &content).ok())
+            self.open_key(&record.sealed)
+                .and_then(|key| decrypt(&key, &content).ok())
         } else {
             Some(content)
         };
+        let linked = record.linked.as_ref().map(|l| {
+            json!({
+                "program": l.program.to_string(),
+                "target": hex::encode(l.target),
+                "record_actor": l.record_actor.to_string(),
+                "name_target": match l.name_target {
+                    NameTarget::TopLevel { slot_id } => json!({ "kind": "top_level", "slot_id": hex::encode(slot_id) }),
+                    NameTarget::Subname { parent_id, sub_id } => json!({
+                        "kind": "subname",
+                        "parent_id": hex::encode(parent_id),
+                        "sub_id": hex::encode(sub_id),
+                    }),
+                },
+            })
+        });
         Ok(json!({
+            "version": record.version,
             "token_id": hex::encode(record.token_id),
             "address": token_address(&self.program, &record.token_id).to_string(),
             "owner_tag": hex::encode(record.owner),
             "holder": holder.map(|account| account_label(self, account)),
             "collection": collection,
+            "linked": linked,
+            "shielded": record.shielded,
+            "expires": record.expires,
+            "frozen": record.frozen,
             "sealed": sealed,
             "readable": opened.is_some(),
             "content": opened.as_deref().map(content_value),
         }))
     }
 
-    /// Program accounts touched since the program was deployed, from a scan of
-    /// every block, kept beside the wallet so each run reads only new blocks.
     async fn scan(&self) -> Result<ScanCache> {
         use futures::StreamExt as _;
-        let path = fetch_persistent_storage_path()?.with_file_name(format!("lez-nft-scan-{}.json", self.program));
+        let path = fetch_persistent_storage_path()?
+            .with_file_name(format!("lez-nft-v3-scan-{}.json", self.program));
         let mut cache: ScanCache = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let first = cache.last.map_or(DEPLOY_BLOCK, |last| last + 1);
-        let last = self.wallet.get_last_block_id().await.context("cannot read the chain's height")?;
+        let deploy_block = std::env::var("LEZ_NFT_DEPLOY_BLOCK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEPLOY_BLOCK);
+        let first = cache.last.map_or(deploy_block, |last| last + 1);
+        let last = self
+            .wallet
+            .get_last_block_id()
+            .await
+            .context("cannot read the chain's height")?;
         if first > last {
             return Ok(cache);
         }
         say!("scanning blocks {first}-{last}");
-        let url = self.wallet.config().sequencer.sequencer_addr.to_string();
-        let ranges: Vec<(u64, u64)> = (first..=last).step_by(200).map(|start| (start, (start + 199).min(last))).collect();
+        let rpc_client = self.wallet.client_owned();
+        let ranges: Vec<(u64, u64)> = (first..=last)
+            .step_by(200)
+            .map(|start| (start, (start + 199).min(last)))
+            .collect();
         let fetched: Vec<Result<Vec<common::block::Block>>> = futures::stream::iter(ranges)
             .map(|(start, end)| {
-                let url = url.clone();
+                let rpc_client = rpc_client.clone();
                 async move {
-                    tokio::task::spawn_blocking(move || block_range(&url, start, end)).await.map_err(|e| anyhow!("{e}"))?
+                    rpc_client
+                        .get_block_range(start, end)
+                        .await
+                        .map_err(|e| anyhow!("get_block_range({start}, {end}): {e}"))
                 }
             })
             .buffered(8)
@@ -906,8 +892,10 @@ impl Client {
             .await;
         for blocks in fetched {
             for block in blocks? {
-                for tx in &block.body.transactions {
-                    self.touched(tx, &mut cache);
+                for (pos, tx) in block.body.transactions.iter().enumerate() {
+                    if !block.body.is_reverted(pos) {
+                        self.touched(tx, &mut cache);
+                    }
                 }
             }
         }
@@ -916,51 +904,79 @@ impl Client {
         Ok(cache)
     }
 
-    /// Records the tokens and collections one transaction touched. A public one
-    /// carries its instruction; a private one carries only its effects.
-    fn touched(&self, tx: &common::transaction::LeeTransaction, cache: &mut ScanCache) {
+    fn touched(&self, tx: &LeeTransaction, cache: &mut ScanCache) {
         let program = &self.program;
+        let cfg_addr = config_address(program);
         let mut token = |id: &TokenId| cache.tokens.insert(token_address(program, id).to_string());
         match tx {
-            common::transaction::LeeTransaction::Public(tx) if tx.message.program_account_id == *program => {
-                match borsh::from_slice::<Instruction>(&tx.message.instruction_data) {
-                    Ok(Instruction::CreateCollection { collection_id, .. }) => {
-                        cache.collections.insert(collection_address(program, &collection_id).to_string());
-                    }
-                    Ok(Instruction::MintFromCollection { collection_id, serial, .. }) => {
-                        token(&serial_token_id(&collection_id, serial));
-                    }
-                    Ok(Instruction::Mint { token_id, .. } | Instruction::Transfer { token_id, .. }) => {
-                        token(&token_id);
-                    }
-                    _ => {}
-                }
-            }
-            common::transaction::LeeTransaction::PrivacyPreserving(tx) => {
-                for action in &tx.message.public_actions {
-                    for effect in &action.effects {
-                        if effect.program_account_id != *program {
-                            continue;
-                        }
-                        let address = action.account_id.to_string();
-                        match borsh::from_slice::<Effect>(&effect.data) {
-                            Ok(Effect::CreateCollection(_)) => {
-                                cache.collections.insert(address);
+            LeeTransaction::Public(tx) => {
+                let root = &tx.message().execution.root;
+                if root.to.program_account_id == *program {
+                    if let Ok(Message::Instruction(instr)) = borsh::from_slice::<Message>(&root.message) {
+                        match instr {
+                            Instruction::CreateCollection { collection_id, .. } => {
+                                cache.collections.insert(
+                                    collection_address(program, &collection_id).to_string(),
+                                );
                             }
-                            Ok(Effect::Mint(_) | Effect::Transfer { .. }) => {
-                                cache.tokens.insert(address);
+                            Instruction::MintFromCollection { collection_id, serial, .. } => {
+                                token(&serial_token_id(&collection_id, serial));
+                            }
+                            Instruction::Mint { token_id, .. }
+                            | Instruction::Transfer { token_id, .. } => {
+                                token(&token_id);
                             }
                             _ => {}
                         }
                     }
                 }
+                for actor in tx.message().public_context.actors.keys() {
+                    if actor.program_account_id == *program && actor.account_id != cfg_addr {
+                        let addr = actor.account_id.to_string();
+                        if !cache.collections.contains(&addr) {
+                            cache.tokens.insert(addr);
+                        }
+                    }
+                }
             }
-            _ => {}
+            LeeTransaction::PrivacyPreserving(tx) => {
+                for step in &tx.message().execution.boundary {
+                    if let BoundaryStep::PrivateToPublic(delivery) = step {
+                        if delivery.envelope.to.program_account_id != *program {
+                            continue;
+                        }
+                        let addr = delivery.envelope.to.account_id.to_string();
+                        match borsh::from_slice::<Message>(&delivery.envelope.message) {
+                            Ok(Message::Effect(Effect::CreateCollection(_))) => {
+                                cache.collections.insert(addr);
+                            }
+                            Ok(
+                                Message::Effect(Effect::Mint(_) | Effect::Transfer { .. })
+                                | Message::AuthoritySync(
+                                    AuthorityOp::Mint { .. } | AuthorityOp::Transfer { .. },
+                                ),
+                            ) => {
+                                cache.tokens.insert(addr);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                for actor in tx.message().public_context.actors.keys() {
+                    if actor.program_account_id == *program && actor.account_id != cfg_addr {
+                        let addr = actor.account_id.to_string();
+                        if !cache.collections.contains(&addr) {
+                            cache.tokens.insert(addr);
+                        }
+                    }
+                }
+            }
         }
     }
 
-    async fn raw_shard(&self, address: &str) -> Result<Vec<u8>> {
-        self.shard(address.parse().map_err(|e| anyhow!("{address}: {e}"))?).await
+    async fn raw_actor_state(&self, address: &str) -> Result<Vec<u8>> {
+        self.actor_state(address.parse().map_err(|e| anyhow!("{address}: {e}"))?)
+            .await
     }
 
     async fn describe_collection(&self, record: &CollectionRecord) -> Value {
@@ -990,56 +1006,30 @@ impl Client {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ScanCache {
     last: Option<u64>,
-    tokens: std::collections::BTreeSet<String>,
-    collections: std::collections::BTreeSet<String>,
+    tokens: BTreeSet<String>,
+    collections: BTreeSet<String>,
 }
 
 fn account_label(client: &Client, account: AccountId) -> String {
-    if client.is_private(account) { format!("Private/{account}") } else { format!("Public/{account}") }
-}
-
-/// Content as JSON when it is JSON, else as text.
-fn content_value(bytes: &[u8]) -> Value {
-    serde_json::from_slice(bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()))
-}
-
-/// Blocks `start..=end` from the sequencer's `getBlockRange`.
-fn block_range(url: &str, start: u64, end: u64) -> Result<Vec<common::block::Block>> {
-    use base64::Engine as _;
-    let reply = rpc_call(url, "getBlockRange", json!([start, end]))?;
-    let list = reply.as_array().ok_or_else(|| anyhow!("blocks {start}-{end} did not come back as a list"))?;
-    list.iter()
-        .map(|item| {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(item.as_str().unwrap_or_default())
-                .map_err(|e| anyhow!("a block is not base64: {e}"))?;
-            borsh::from_slice::<common::block::Block>(&bytes).map_err(|e| anyhow!("a block does not decode: {e}"))
-        })
-        .collect()
-}
-
-fn rpc_call(rpc: &str, method: &str, params: Value) -> Result<Value> {
-    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    let reply: Value = serde_json::from_str(
-        &ureq::post(rpc)
-            .header("Content-Type", "application/json")
-            .send(body.to_string())
-            .with_context(|| format!("cannot reach the sequencer at {rpc}"))?
-            .body_mut()
-            .read_to_string()?,
-    )?;
-    if let Some(error) = reply.get("error") {
-        bail!("{method}: {error}");
+    if client.is_private(account) {
+        format!("Private/{account}")
+    } else {
+        format!("Public/{account}")
     }
-    Ok(reply["result"].clone())
+}
+
+fn content_value(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()))
 }
 
 fn overrides(rpc: &str) -> Result<WalletConfigOverrides> {
     let sequencer_addr = rpc.parse().map_err(|_| anyhow!("{rpc} is not a URL"))?;
     Ok(WalletConfigOverrides {
-        sequencer: Some(SequencerConnectionData { sequencer_addr, basic_auth: None }),
-        // The testnet is slow to include transactions; the wallet's default of 5 blocks
-        // gives up on most of them.
+        sequencer: Some(SequencerConnectionData {
+            sequencer_addr,
+            basic_auth: None,
+        }),
         seq_tx_poll_max_blocks: Some(60),
         ..Default::default()
     })
@@ -1085,25 +1075,37 @@ async fn run(cli: Cli) -> Result<Value> {
             let mut client = Client::open(&cli.rpc, program, true).await?;
             let public = client.signer("public").await?;
             let private = client.signer("private").await?;
-            say!("moving {amount} from Public/{public} to Private/{private}: proving it here (about 5 minutes)");
-            let saved = client.wallet.config().clone();
-            let mut config = saved.clone();
-            config.gas_limit = NATIVE_TRANSFER_GAS_LIMIT;
-            client.wallet.set_config(config);
-            let sent = NativeTokenTransfer(&client.wallet)
-                .send_shielded_transfer(AccountIdentity::Public(public), private, amount)
-                .await;
-            client.wallet.set_config(saved);
-            let (hash, secret) = sent.map_err(|e| anyhow!("the sequencer did not accept the transfer: {e:?}"))?;
+            say!("moving {amount} from Public/{public} to Private/{private}: proving it here");
+            let (hash, _) = NativeTokenTransfer(&client.wallet)
+                .transfer(
+                    AccountIdentity::Public(public),
+                    AccountIdentity::PrivateOwned(private),
+                    amount,
+                    CreditDelivery::Automatic,
+                )
+                .await
+                .map_err(|e| anyhow!("the sequencer did not accept the transfer: {e:?}"))?;
             say!("submitted {hash}");
-            let (tx, block) = client.wallet.poll_transaction(hash).await.context("the transfer was not included in a block")?;
-            if let common::transaction::LeeTransaction::PrivacyPreserving(tx) = &tx {
-                quietly(|| {
-                    client
-                        .wallet
-                        .decode_insert_privacy_preserving_transaction_results(tx, &[AccDecodeData::Decode(secret, private)])
-                })?;
+            let (tx, block) = client
+                .wallet
+                .poll_transaction(hash)
+                .await
+                .context("the transfer was not included in a block")?;
+            let reverted = !client
+                .wallet
+                .client()
+                .get_transaction_receipt(hash)
+                .await?
+                .ok_or_else(|| anyhow!("transaction {hash} has no receipt"))?
+                .success;
+            if let LeeTransaction::PrivacyPreserving(pp_tx) = &tx {
+                let key_chain = client.wallet.storage_mut().key_chain_mut();
+                let mut index = key_chain.build_latest_nullifier_index();
+                key_chain.follow_transaction(&pp_tx.message, reverted, false, &mut index);
                 quietly(|| client.wallet.store_persistent_data())?;
+            }
+            if reverted {
+                bail!("transfer {hash} reverted in block {block}");
             }
             say!("applied in block {block}");
             Ok(json!({ "tx": hash.to_string(), "block": block }))
@@ -1145,7 +1147,42 @@ async fn run(cli: Cli) -> Result<Value> {
             Ok(json!({ "account": format!("Private/{account}"), "code": code }))
         }
 
-        Command::Create { content, supply, price, payee, from, force } => {
+        Command::Configure {
+            from,
+            admin,
+            authorities,
+        } => {
+            let mut client = Client::open(&cli.rpc, program, true).await?;
+            let signer = client.signer(&from).await?;
+            let admin = match admin {
+                Some(a) => parse_account(&a)?,
+                None => signer,
+            };
+            let authorities: Vec<AuthorizedProgram> = authorities
+                .iter()
+                .map(|s| parse_authority(s))
+                .collect::<Result<_>>()?;
+            let instruction = Instruction::Configure { admin, authorities };
+            let mentions = vec![
+                client
+                    .signer_identity(signer)
+                    .select_program_actor_state(program),
+                client.pda_mention(config_seed()),
+            ];
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
+            Ok(json!({ "admin": admin.to_string(), "tx": tx, "block": block }))
+        }
+
+        Command::Create {
+            content,
+            supply,
+            price,
+            payee,
+            from,
+            force,
+        } => {
             let mut client = Client::open(&cli.rpc, program, true).await?;
             let creator = client.signer(&from).await?;
             let payee = match (price, payee.as_deref()) {
@@ -1159,14 +1196,18 @@ async fn run(cli: Cli) -> Result<Value> {
                     let recipient = parse_recipient(given)?;
                     client.check_recipient(&recipient, force).await?;
                     match (recipient.npk, recipient.vpk) {
-                        (Some(npk), Some(vpk)) => Some(Payee::Private { npk: npk.0, vpk: vpk.to_bytes().to_vec() }),
-                        _ if client.is_private(recipient.account) => Some(client.own_payee(recipient.account)?),
+                        (Some(npk), Some(vpk)) => Some(Payee::Private {
+                            npk: npk.0,
+                            vpk: vpk.to_bytes().to_vec(),
+                        }),
+                        _ if client.is_private(recipient.account) => {
+                            Some(client.own_payee(recipient.account)?)
+                        }
                         _ => Some(Payee::Public(recipient.account)),
                     }
                 }
             };
             let collection_id = random32();
-            let collection = collection_address(&program, &collection_id);
             say!("collection {}", hex::encode(collection_id));
             let instruction = Instruction::CreateCollection {
                 collection_id,
@@ -1175,27 +1216,42 @@ async fn run(cli: Cli) -> Result<Value> {
                 supply,
                 content: read_arg(&content)?,
             };
-            let (tx, block) = client.send(&[row(collection, false), row(creator, true)], &instruction).await?;
+            let mentions = vec![
+                client
+                    .signer_identity(creator)
+                    .select_program_actor_state(program),
+                client.pda_mention(config_seed()),
+                client.pda_mention(collection_seed(&collection_id)),
+            ];
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
             Ok(json!({ "collection_id": hex::encode(collection_id), "tx": tx, "block": block }))
         }
 
         Command::Collection { id } => {
             let client = Client::open(&cli.rpc, program, false).await?;
-            let record = client.collection(&id).await?.ok_or_else(|| anyhow!("no collection {}", hex::encode(id)))?;
+            let record = client
+                .collection(&id)
+                .await?
+                .ok_or_else(|| anyhow!("no collection {}", hex::encode(id)))?;
             let value = client.describe_collection(&record).await;
             say!("{}", serde_json::to_string_pretty(&value)?);
             Ok(value)
         }
 
-        Command::Buy { collection, from, to, force } => {
+        Command::Buy {
+            collection,
+            from,
+            to,
+            force,
+        } => {
             let mut client = Client::open(&cli.rpc, program, true).await?;
             let buyer = client.signer(&from).await?;
             let recipient = to.as_deref().map(parse_recipient).transpose()?;
             if let Some(recipient) = &recipient {
                 client.check_recipient(recipient, force).await?;
             }
-            // A public buyer who loses a race to the next serial tries the one after;
-            // a private one has spent minutes proving and is told instead.
             let attempts = if client.is_private(buyer) { 1 } else { 3 };
             let mut last_error = None;
             for _ in 0..attempts {
@@ -1208,32 +1264,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 }
                 let serial = record.minted + 1;
                 let token_id = serial_token_id(&collection, serial);
-                let collection_account = row(collection_address(&program, &collection), false);
-                let token = row(token_address(&program, &token_id), false);
-                // A private payee is paid at a new account under its keys, at an
-                // identifier picked here.
-                let mut payee_identifier = None;
-                let rows = match &record.payee {
-                    Some(Payee::Public(payee)) if record.price > 0 => {
-                        vec![collection_account, token, native_row(buyer, true), native_row(*payee, false)]
-                    }
-                    Some(payee @ Payee::Private { npk, vpk }) if record.price > 0 => {
-                        let identifier = random32();
-                        payee_identifier = Some(identifier);
-                        let vpk = ViewingPublicKey::from_bytes(vpk.clone())
-                            .map_err(|e| anyhow!("the collection's payee key does not decode: {e:?}"))?;
-                        let paid = Row {
-                            account: payee.account(Some(identifier)),
-                            signs: false,
-                            native: true,
-                            foreign: Some((NullifierPublicKey(*npk), vpk, Identifier::new(identifier))),
-                        };
-                        vec![collection_account, token, native_row(buyer, true), paid]
-                    }
-                    _ => vec![collection_account, token, row(buyer, true)],
-                };
-                // A private buyer's balance is known here; finding it short after a
-                // 5-minute proof would waste the proof.
+
                 if record.price > 0 && client.is_private(buyer) {
                     client.wallet.sync_to_latest_block().await.ok();
                     let balance = client
@@ -1242,7 +1273,56 @@ async fn run(cli: Cli) -> Result<Value> {
                         .and_then(|found| found.data.native_balance().ok())
                         .unwrap_or(0);
                     if balance < record.price {
-                        bail!("Private/{buyer} holds {balance}; this mint costs {}. Move funds into it first", record.price);
+                        bail!(
+                            "Private/{buyer} holds {balance}; this mint costs {}. Move funds into it first",
+                            record.price
+                        );
+                    }
+                }
+
+                let buyer_id = client.signer_identity(buyer);
+                let mut mentions = vec![
+                    buyer_id.clone().select_program_actor_state(program),
+                    client.pda_mention(collection_seed(&collection)),
+                    client.pda_mention(token_seed(&token_id)),
+                ];
+                let mut payee_opening = None;
+                let mut async_delivery = AsyncDelivery::default();
+                if record.price > 0 {
+                    mentions.push(buyer_id.clone().balance());
+                    match &record.payee {
+                        Some(Payee::Public(payee)) => {
+                            if *payee != buyer {
+                                mentions.push(
+                                    AccountIdentity::PublicNoSign(*payee)
+                                        .balance()
+                                        .without_authorization(),
+                                );
+                            }
+                        }
+                        Some(Payee::Private { npk, vpk }) => {
+                            let opening = random32();
+                            payee_opening = Some(opening);
+                            let vpk = ViewingPublicKey::from_bytes(vpk.clone())
+                                .map_err(|e| anyhow!("collection payee vpk does not decode: {e:?}"))?;
+                            let dest = AccountMention {
+                                address_openings: BTreeSet::from([opening]),
+                                ..AccountIdentity::PrivateForeign {
+                                    npk: NullifierPublicKey(*npk),
+                                    vpk,
+                                    kind: PrivateAccountKind::Regular,
+                                }
+                                .balance()
+                            };
+                            let (_, mut delivery) = if client.is_private(buyer) {
+                                client.wallet.seal_destination(dest)?
+                            } else {
+                                client.wallet.async_destination(dest)?
+                            };
+                            delivery.promotions.listed_only = true;
+                            async_delivery = delivery;
+                        }
+                        None => {}
                     }
                 }
                 say!("minting #{serial} of {} for {}", record.supply, record.price);
@@ -1251,12 +1331,20 @@ async fn run(cli: Cli) -> Result<Value> {
                     serial,
                     price: record.price,
                     payee: record.payee.clone(),
-                    payee_identifier,
+                    payee_opening,
                     owner: recipient.as_ref().map(|r| owner_tag(&token_id, &r.account)),
                 };
-                match client.send(&rows, &instruction).await {
+                match client
+                    .send_message(mentions, &[], async_delivery, &instruction)
+                    .await
+                {
                     Ok((tx, block)) => {
-                        return Ok(json!({ "token_id": hex::encode(token_id), "serial": serial, "tx": tx, "block": block }));
+                        return Ok(json!({
+                            "token_id": hex::encode(token_id),
+                            "serial": serial,
+                            "tx": tx,
+                            "block": block,
+                        }));
                     }
                     Err(error) => {
                         say!("{error:#}");
@@ -1267,7 +1355,15 @@ async fn run(cli: Cli) -> Result<Value> {
             Err(last_error.expect("at least one attempt"))
         }
 
-        Command::Mint { content, from, to, encrypt: seal, key_file, token_id, force } => {
+        Command::Mint {
+            content,
+            from,
+            to,
+            encrypt: seal,
+            key_file,
+            token_id,
+            force,
+        } => {
             let mut client = Client::open(&cli.rpc, program, true).await?;
             let minter = client.signer(&from).await?;
             let recipient = to.as_deref().map(parse_recipient).transpose()?;
@@ -1278,18 +1374,24 @@ async fn run(cli: Cli) -> Result<Value> {
             let mut content = read_arg(&content)?;
             let mut sealed = Vec::new();
             if seal {
-                // The owner reads it, and so does a private minter, who keeps a copy.
                 let owner_vpk = match &recipient {
                     Some(recipient) => recipient.vpk.clone().ok_or_else(|| {
-                        anyhow!("a sealed token's owner must be given as a receive code (`lez-nft receive-code`)")
+                        anyhow!(
+                            "a sealed token's owner must be given as a receive code (`lez-nft receive-code`)"
+                        )
                     })?,
-                    None => client
-                        .own_vpk(minter)
-                        .ok_or_else(|| anyhow!("a sealed token needs a private owner: use --from private or --to <receive code>"))?,
+                    None => client.own_vpk(minter).ok_or_else(|| {
+                        anyhow!(
+                            "a sealed token needs a private owner: use --from private or --to <receive code>"
+                        )
+                    })?,
                 };
                 let minter_vpk = client.own_vpk(minter);
                 let mut readers = vec![&owner_vpk];
-                if let Some(vpk) = minter_vpk.as_ref().filter(|vpk| vpk.to_bytes() != owner_vpk.to_bytes()) {
+                if let Some(vpk) = minter_vpk
+                    .as_ref()
+                    .filter(|vpk| vpk.to_bytes() != owner_vpk.to_bytes())
+                {
                     readers.push(vpk);
                 }
                 let key = match &key_file {
@@ -1306,43 +1408,89 @@ async fn run(cli: Cli) -> Result<Value> {
                 content,
                 sealed,
             };
-            let rows = [row(token_address(&program, &token_id), false), row(minter, true)];
-            let (tx, block) = client.send(&rows, &instruction).await?;
+            let mentions = vec![
+                client
+                    .signer_identity(minter)
+                    .select_program_actor_state(program),
+                client.pda_mention(token_seed(&token_id)),
+            ];
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
             Ok(json!({ "token_id": hex::encode(token_id), "tx": tx, "block": block }))
         }
 
-        Command::SealFile { input, out, key_out } => {
+        Command::SealFile {
+            input,
+            out,
+            key_out,
+        } => {
             let key = random32();
             let plain = std::fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
-            std::fs::write(&out, encrypt(&key, &plain)).with_context(|| format!("writing {}", out.display()))?;
+            std::fs::write(&out, encrypt(&key, &plain))
+                .with_context(|| format!("writing {}", out.display()))?;
             let key_out = key_out.unwrap_or_else(|| PathBuf::from(format!("{}.key", out.display())));
             write_private(&key_out, hex::encode(key).as_bytes())?;
-            say!("encrypted {} to {}; key in {}", input.display(), out.display(), key_out.display());
+            say!(
+                "encrypted {} to {}; key in {}",
+                input.display(),
+                out.display(),
+                key_out.display()
+            );
             Ok(json!({ "out": out, "key_file": key_out }))
         }
 
-        Command::OpenFile { token_id, input, out } => {
+        Command::OpenFile {
+            token_id,
+            input,
+            out,
+        } => {
             let client = Client::open(&cli.rpc, program, false).await?;
-            let record = client.token(&token_id).await?.ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
-            let key = client.open_key(&record.sealed).ok_or_else(|| anyhow!("this wallet cannot open that token"))?;
+            let record = client
+                .token(&token_id)
+                .await?
+                .ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
+            let key = client
+                .open_key(&record.sealed)
+                .ok_or_else(|| anyhow!("this wallet cannot open that token"))?;
             let data = std::fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
-            std::fs::write(&out, decrypt(&key, &data)?).with_context(|| format!("writing {}", out.display()))?;
+            std::fs::write(&out, decrypt(&key, &data)?)
+                .with_context(|| format!("writing {}", out.display()))?;
             say!("decrypted to {}", out.display());
             Ok(json!({ "out": out }))
         }
 
         Command::Info { token_id } => {
             let client = Client::open(&cli.rpc, program, false).await?;
-            let record = client.token(&token_id).await?.ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
+            let record = client
+                .token(&token_id)
+                .await?
+                .ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
             let value = client.describe(&record).await?;
             say!("{}", serde_json::to_string_pretty(&value)?);
             Ok(value)
         }
 
-        Command::Transfer { token_id, to, force } => {
+        Command::Transfer {
+            token_id,
+            to,
+            registry_actors,
+            force,
+        } => {
             let mut client = Client::open(&cli.rpc, program, true).await?;
-            let record = client.token(&token_id).await?.ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
-            let owner = client.holder(&record).ok_or_else(|| anyhow!("this wallet does not hold that token"))?;
+            let record = client
+                .token(&token_id)
+                .await?
+                .ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
+            if record.shielded {
+                bail!("token is shielded; unshield it before transferring");
+            }
+            if record.frozen {
+                bail!("token is frozen");
+            }
+            let owner = client
+                .holder(&record)
+                .ok_or_else(|| anyhow!("this wallet does not hold that token"))?;
             let recipient = parse_recipient(&to)?;
             client.check_recipient(&recipient, force).await?;
             let sealed = if record.sealed.is_empty() {
@@ -1352,25 +1500,193 @@ async fn run(cli: Cli) -> Result<Value> {
                     .vpk
                     .as_ref()
                     .ok_or_else(|| anyhow!("the token is sealed: give the new owner as a receive code"))?;
-                let key = client.open_key(&record.sealed).ok_or_else(|| anyhow!("this wallet cannot open that token"))?;
+                let key = client
+                    .open_key(&record.sealed)
+                    .ok_or_else(|| anyhow!("this wallet cannot open that token"))?;
                 Some(seal_key(&key, &[vpk]))
+            };
+
+            let mut mentions = vec![
+                client
+                    .signer_identity(owner)
+                    .select_program_actor_state(program),
+                client.pda_mention(token_seed(&token_id)),
+            ];
+            let mut extra_programs = Vec::new();
+            let (new_owner, now, linked_target) = match &record.linked {
+                Some(LinkedAuthority {
+                    program: reg_prog,
+                    target,
+                    record_actor,
+                    ..
+                }) => {
+                    mentions.push(
+                        AccountIdentity::PublicNoSign(*record_actor)
+                            .select_program_actor_state(*reg_prog)
+                            .without_authorization(),
+                    );
+                    for &extra in &registry_actors {
+                        if extra != *record_actor {
+                            mentions.push(
+                                AccountIdentity::PublicNoSign(extra)
+                                    .select_program_actor_state(*reg_prog)
+                                    .without_authorization(),
+                            );
+                        }
+                    }
+                    extra_programs.push(*reg_prog);
+                    (
+                        linked_owner_tag(target, &recipient.account),
+                        Some(now_ms()),
+                        Some(*target),
+                    )
+                }
+                None => (owner_tag(&token_id, &recipient.account), None, None),
             };
             let instruction = Instruction::Transfer {
                 token_id,
-                new_owner: owner_tag(&token_id, &recipient.account),
+                new_owner,
                 sealed,
+                now,
+                linked_target,
             };
-            let (tx, block) = client.send(&[row(token_address(&program, &token_id), false), row(owner, true)], &instruction).await?;
+            let (tx, block) = client
+                .send_message(mentions, &extra_programs, AsyncDelivery::default(), &instruction)
+                .await?;
             Ok(json!({ "token_id": hex::encode(token_id), "tx": tx, "block": block }))
         }
 
         Command::Burn { token_id } => {
             let mut client = Client::open(&cli.rpc, program, true).await?;
-            let record = client.token(&token_id).await?.ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
-            let owner = client.holder(&record).ok_or_else(|| anyhow!("this wallet does not hold that token"))?;
+            let record = client
+                .token(&token_id)
+                .await?
+                .ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
+            if record.linked.is_some() {
+                bail!("linked token cannot be burned directly; release it via its linked registry");
+            }
+            let owner = client
+                .holder(&record)
+                .ok_or_else(|| anyhow!("this wallet does not hold that token"))?;
             let instruction = Instruction::Burn { token_id };
-            let (tx, block) = client.send(&[row(token_address(&program, &token_id), false), row(owner, true)], &instruction).await?;
+            let mentions = vec![
+                client
+                    .signer_identity(owner)
+                    .select_program_actor_state(program),
+                client.pda_mention(token_seed(&token_id)),
+            ];
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
             Ok(json!({ "token_id": hex::encode(token_id), "tx": tx, "block": block }))
+        }
+
+        Command::ShieldDeed {
+            token_id,
+            deed_owner,
+        } => {
+            let mut client = Client::open(&cli.rpc, program, true).await?;
+            let record = client
+                .token(&token_id)
+                .await?
+                .ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
+            if record.linked.is_some() {
+                bail!("linked token must be shielded through its linked registry");
+            }
+            let owner = client
+                .holder(&record)
+                .ok_or_else(|| anyhow!("this wallet does not hold that token"))?;
+            let deed_holder = match deed_owner {
+                Some(ref s) => parse_account(s)?,
+                None if client.is_private(owner) => owner,
+                None => client.signer("private").await?,
+            };
+            let (npk, vpk) = client.own_keys(deed_holder)?;
+            let seed = deed_seed(&token_id);
+            let deed_pda = deed_address(&program, &token_id, &npk, &vpk);
+            if client.wallet.resolve_private_account(deed_pda).is_none() {
+                client
+                    .wallet
+                    .storage_mut()
+                    .key_chain_mut()
+                    .insert_private_account(
+                        deed_pda,
+                        PrivateAccountKind::Pda {
+                            account_id: program,
+                            seed,
+                        },
+                        Account::default(),
+                    )?;
+                quietly(|| client.wallet.store_persistent_data())?;
+            }
+            let instruction = Instruction::Shield {
+                token_id,
+                deed_account: deed_pda,
+            };
+            let mentions = vec![
+                client
+                    .signer_identity(owner)
+                    .select_program_actor_state(program),
+                client.pda_mention(token_seed(&token_id)),
+                AccountIdentity::PrivateOwned(deed_pda)
+                    .select_program_actor_state(program)
+                    .without_authorization(),
+            ];
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
+            Ok(json!({
+                "token_id": hex::encode(token_id),
+                "deed_account": deed_pda.to_string(),
+                "tx": tx,
+                "block": block,
+            }))
+        }
+
+        Command::UnshieldDeed {
+            token_id,
+            deed_owner,
+        } => {
+            let mut client = Client::open(&cli.rpc, program, true).await?;
+            let record = client
+                .token(&token_id)
+                .await?
+                .ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
+            if record.linked.is_some() {
+                bail!("linked token must be unshielded through its linked registry");
+            }
+            let owner = client
+                .holder(&record)
+                .ok_or_else(|| anyhow!("this wallet does not hold that token"))?;
+            let deed_holder = match deed_owner {
+                Some(ref s) => parse_account(s)?,
+                None if client.is_private(owner) => owner,
+                None => client.signer("private").await?,
+            };
+            let (npk, vpk) = client.own_keys(deed_holder)?;
+            let deed_pda = deed_address(&program, &token_id, &npk, &vpk);
+            let instruction = Instruction::Unshield {
+                token_id,
+                deed_account: deed_pda,
+            };
+            let mentions = vec![
+                client
+                    .signer_identity(owner)
+                    .select_program_actor_state(program),
+                client.pda_mention(token_seed(&token_id)),
+                AccountIdentity::PrivateOwned(deed_pda)
+                    .select_program_actor_state(program)
+                    .without_authorization(),
+            ];
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
+            Ok(json!({
+                "token_id": hex::encode(token_id),
+                "deed_account": deed_pda.to_string(),
+                "tx": tx,
+                "block": block,
+            }))
         }
 
         Command::Portfolio => {
@@ -1378,14 +1694,20 @@ async fn run(cli: Cli) -> Result<Value> {
             let cache = client.scan().await?;
             let mut held = Vec::new();
             for address in &cache.tokens {
-                let bytes = client.raw_shard(address).await?;
-                let Ok(record) = borsh::from_slice::<NftRecord>(&bytes) else { continue };
+                let bytes = client.raw_actor_state(address).await?;
+                let Ok(record) = borsh::from_slice::<NftRecord>(&bytes) else {
+                    continue;
+                };
                 if client.holder(&record).is_some() {
                     held.push(client.describe(&record).await?);
                 }
             }
             for token in &held {
-                say!("{}  {}", token["token_id"].as_str().unwrap_or_default(), token["content"]);
+                say!(
+                    "{}  {}",
+                    token["token_id"].as_str().unwrap_or_default(),
+                    token["content"]
+                );
             }
             if held.is_empty() {
                 say!("this wallet holds no tokens");
@@ -1398,10 +1720,18 @@ async fn run(cli: Cli) -> Result<Value> {
             let cache = client.scan().await?;
             let mut list = Vec::new();
             for address in &cache.collections {
-                let bytes = client.raw_shard(address).await?;
-                let Ok(record) = borsh::from_slice::<CollectionRecord>(&bytes) else { continue };
+                let bytes = client.raw_actor_state(address).await?;
+                let Ok(record) = borsh::from_slice::<CollectionRecord>(&bytes) else {
+                    continue;
+                };
                 let value = client.describe_collection(&record).await;
-                say!("{}  {}/{}  {}", value["id"].as_str().unwrap_or_default(), record.minted, record.supply, value["content"]);
+                say!(
+                    "{}  {}/{}  {}",
+                    value["id"].as_str().unwrap_or_default(),
+                    record.minted,
+                    record.supply,
+                    value["content"]
+                );
                 list.push(value);
             }
             Ok(json!({ "collections": list, "scanned_to": cache.last }))
@@ -1454,7 +1784,10 @@ async fn main() {
         }
         Err(error) => {
             if json {
-                println!("{}", json!({ "success": false, "value": null, "error": format!("{error:#}") }));
+                println!(
+                    "{}",
+                    json!({ "success": false, "value": null, "error": format!("{error:#}") })
+                );
             } else {
                 eprintln!("error: {error:#}");
             }
@@ -1463,19 +1796,8 @@ async fn main() {
     }
 }
 
-// ---------------------------------------------------------------- plumbing (from logos-names)
+// ---------------------------------------------------------------- plumbing
 
-/// Runs `guest` in the RISC Zero executor with the input `write` gives it, returning
-/// the cycles it took and its journal.
-fn run_guest(guest: &Program, write: impl FnOnce(&mut ExecutorEnvBuilder) -> Result<()>) -> Result<(u64, Vec<u8>)> {
-    let mut builder = ExecutorEnv::builder();
-    write(&mut builder)?;
-    let info = default_executor().execute(builder.build()?, guest.elf())?;
-    Ok((info.cycles(), info.journal.bytes))
-}
-
-/// Private transactions are proven by RISC Zero's `r0vm`. Use the copy next to this
-/// binary unless `RISC0_SERVER_PATH` names another.
 fn use_bundled_prover() {
     if std::env::var_os("RISC0_SERVER_PATH").is_some() {
         return;
@@ -1490,8 +1812,6 @@ fn use_bundled_prover() {
     }
 }
 
-/// Runs `run` with stdout sent nowhere: the wallet prints its internals when it saves
-/// and when it takes in a private account's new state, which would spoil `--json`.
 fn quietly<T>(run: impl FnOnce() -> T) -> T {
     use std::io::Write as _;
     use std::os::fd::AsRawFd as _;
@@ -1516,43 +1836,36 @@ fn quietly<T>(run: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Runs program logic that refuses by panicking, turning the panic into an error.
-fn refusal_as_error<T>(run: impl FnOnce() -> T) -> Result<T> {
-    let previous_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-    std::panic::set_hook(previous_hook);
-    outcome.map_err(|payload| {
-        let reason = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("the program refused the transaction");
-        anyhow!("refused: {reason}")
-    })
-}
-
-/// Runs the LEZ wallet's command line with `args`, as its own `wallet` binary would.
 async fn run_wallet(args: Vec<String>, overrides: Option<WalletConfigOverrides>) -> Result<()> {
     use clap::{CommandFactory as _, Parser as _};
     use wallet::cli::{Args, execute_continuous_run, execute_subcommand};
 
-    let Args { continuous_run, command } = Args::parse_from(std::iter::once("lez-nft wallet".to_owned()).chain(args));
+    let Args {
+        continuous_run,
+        command,
+        ..
+    } = Args::parse_from(std::iter::once("lez-nft wallet".to_owned()).chain(args));
     write_default_wallet_files()?;
     let config_path = fetch_config_path()?;
     let storage_path = fetch_persistent_storage_path()?;
     if let Some(command) = command {
         let mut wallet = if storage_path.exists() {
-            WalletCore::new_update_chain(config_path, storage_path, overrides)?
+            let password = read_password(&storage_path)?;
+            WalletCore::new_update_chain(config_path, storage_path, overrides, &password)?
         } else {
-            let (wallet, mnemonic) = WalletCore::new_init_storage(config_path, storage_path, overrides, "")?;
-            println!("Created a new wallet. Its recovery phrase, the only way to get it back:\n\n  {mnemonic}\n");
+            let (wallet, mnemonic) =
+                WalletCore::new_init_storage(config_path, storage_path, overrides, "")?;
+            println!(
+                "Created a new wallet. Its recovery phrase, the only way to get it back:\n\n  {mnemonic}\n"
+            );
             quietly(|| wallet.store_persistent_data())?;
             wallet
         };
         execute_subcommand(&mut wallet, command).await?;
     } else if continuous_run {
-        let mut wallet = WalletCore::new_update_chain(config_path, storage_path, overrides)?;
+        let password = read_password(&storage_path)?;
+        let mut wallet =
+            WalletCore::new_update_chain(config_path, storage_path, overrides, &password)?;
         execute_continuous_run(&mut wallet).await?;
     } else {
         println!("{}", Args::command().name("lez-nft wallet").render_long_help());
@@ -1560,12 +1873,11 @@ async fn run_wallet(args: Vec<String>, overrides: Option<WalletConfigOverrides>)
     Ok(())
 }
 
-/// Writes the wallet's default config if it is missing (the wallet would, but says so
-/// on stdout).
 fn write_default_wallet_files() -> Result<()> {
     let config_path = fetch_config_path()?;
     if let Some(home) = config_path.parent() {
-        std::fs::create_dir_all(home).with_context(|| format!("failed to create the wallet home {}", home.display()))?;
+        std::fs::create_dir_all(home)
+            .with_context(|| format!("failed to create the wallet home {}", home.display()))?;
     }
     if !config_path.exists() {
         let config = serde_json::to_value(wallet::config::WalletConfig::default())?;
@@ -1578,41 +1890,33 @@ fn write_default_wallet_files() -> Result<()> {
 mod tests {
     use super::*;
 
-    fn sample() -> (NullifierPublicKey, Identifier, ViewingPublicKey) {
-        let vpk = ViewingPublicKey::from_bytes(vec![0; lez_nft_core::VPK_LEN]).expect("a zero key decodes");
-        (NullifierPublicKey([5; 32]), Identifier::new([9; 32]), vpk)
+    fn sample() -> (NullifierPublicKey, ViewingPublicKey) {
+        let vpk = ViewingPublicKey::from_bytes(vec![0; lez_nft_core::VPK_LEN])
+            .expect("a zero key decodes");
+        (NullifierPublicKey([5; 32]), vpk)
     }
 
     #[test]
     fn receive_code_round_trips() {
-        let (npk, identifier, vpk) = sample();
-        let code = receive_code(&npk, &identifier, &vpk);
-        assert!(code.starts_with(RECEIVE_PREFIX_V2));
+        let (npk, vpk) = sample();
+        let code = receive_code(&npk, &vpk);
+        assert!(code.starts_with(RECEIVE_PREFIX_V3));
         let recipient = parse_recipient(&code).expect("parses");
-        assert_eq!(recipient.account, AccountId::for_regular_private_account(&npk, &vpk, identifier));
+        assert_eq!(
+            recipient.account,
+            AccountId::for_regular_private_account(&npk, &vpk)
+        );
     }
 
     #[test]
     fn damaged_receive_code_is_refused() {
-        let (npk, identifier, vpk) = sample();
-        let code = receive_code(&npk, &identifier, &vpk);
-        // One character changed in the middle.
+        let (npk, vpk) = sample();
+        let code = receive_code(&npk, &vpk);
         let mut chars: Vec<char> = code.chars().collect();
-        let i = RECEIVE_PREFIX_V2.len() + 40;
+        let i = RECEIVE_PREFIX_V3.len() + 40;
         chars[i] = if chars[i] == '2' { '3' } else { '2' };
         let damaged: String = chars.into_iter().collect();
         assert!(parse_recipient(&damaged).is_err());
-        // Cut short on paste.
         assert!(parse_recipient(&code[..code.len() - 3]).is_err());
-    }
-
-    #[test]
-    fn old_receive_codes_still_parse() {
-        let (npk, identifier, vpk) = sample();
-        let mut bytes = npk.0.to_vec();
-        bytes.extend_from_slice(identifier.value());
-        bytes.extend_from_slice(vpk.to_bytes());
-        let old = format!("{RECEIVE_PREFIX}{}", bs58::encode(bytes).into_string());
-        assert!(parse_recipient(&old).is_ok());
     }
 }
