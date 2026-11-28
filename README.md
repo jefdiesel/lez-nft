@@ -1,5 +1,11 @@
 # `lez_nft` v3 — Standalone LEZ v0.4.0 NFT Program
 
+> **Status: testnet only, not audited.** This is experimental code for the public LEZ testnet. It has not had a security audit. Don't use it for anything of real value.
+>
+> - `main` and `v3-lez04`: `lez_nft` v3 for LEZ v0.4.0. Not on the public testnet yet (LEZ 0.4 is not live there).
+> - `v2-testnet`: the v2 program, deployed on the public LEZ testnet (v0.3) on 2026-10-23, program id `9W9huNeAds11pdGpMijrdhTkSQ8upNudRnrZJbNNWfoW`.
+> - `gate-v1`: v3 plus the LNS gate (tickets for members-only LNS sites), built and tested against LEZ v0.4.0 only.
+
 `lez_nft` v3 is a standalone non-fungible token and collection program for the **Logos Execution Zone (LEZ v0.4.0, RISC Zero 3.1.0)**. It combines:
 
 - **PDA-per-token storage** — one account can hold unlimited NFTs without per-account binding limits.
