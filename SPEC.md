@@ -15,6 +15,7 @@ In LEZ v0.4.0, programs execute as single-actor message handlers (`lee_core::act
 | Program config | Public PDA | `"lez-nft/v3/config"` | `Config` |
 | Collection record | Public PDA | `"lez-nft/v3/collection/" \|\| collection_id` | `CollectionRecord` |
 | Token record | Public PDA | `"lez-nft/v3/token/" \|\| token_id` | `NftRecord` |
+| Offer escrow | Public PDA | `"lez-nft/v3/offer/" \|\| offer_id` | `OfferRecord` (+ native escrow balance) |
 | Shielded LP-0001 deed | Private PDA | `for_private_pda(NFT, SHA-256("lez-nft/v3/deed/" \|\| token_id), npk, vpk)` | `PrivateDeed` |
 
 Additional hash domains:
@@ -22,10 +23,16 @@ Additional hash domains:
 | Helper | Formula (`SHA-256(...)`) |
 |---|---|
 | `serial_token_id(collection_id, serial)` | `"lez-nft/v3/serial/" \|\| collection_id \|\| serial.to_le_bytes()` |
+| `offer_token_id(offer_id)` | `"lez-nft/v3/offer-token/" \|\| offer_id` (first-sale gated ticket token id) |
+| `house_ticket_token_id(collection_id)` | `"lez-nft/v3/house/" \|\| collection_id` (box-office house ticket token id) |
+| `derive_offer_id(target, holder_key, refund, nonce)` | `"lez-nft/v3/offer-id/" \|\| borsh(target) \|\| holder_key \|\| refund \|\| nonce.to_le_bytes()` |
+| `offer_buyer_tag(offer_id, buyer)` | `"lez-nft/v3/offer-buyer" \|\| offer_id \|\| buyer` |
 | `owner_tag(token_id, account)` | `"lez-nft/v3/owner" \|\| token_id \|\| account` (unlinked tokens) |
 | `linked_owner_tag(target, account)` | `"logos-names/v5/owner" \|\| target \|\| account` (linked LNS tokens) |
 | `creator_tag(collection_id, account)` | `"lez-nft/v3/creator" \|\| collection_id \|\| account` |
 | `lns_collection_id(registry_program)` | `"logos-names/v8/collection/" \|\| registry_program` (convention) |
+| `head_commit(key)` | `"lns-gate/v1/head" \|\| key` |
+| `prev_epoch_key(key)` | `"lns-gate/v1/prev" \|\| key` |
 
 Limits & constants:
 - `VERSION: u8 = 3`
@@ -33,7 +40,9 @@ Limits & constants:
 - `MAX_SEALED_LEN: usize = 8_192` (8 KiB)
 - `MAX_SUPPLY: u32 = 1_000_000`
 - `MAX_AUTHORITIES: usize = 32`
-- `VPK_LEN: usize = 1184` (ML-KEM-768 encapsulation key)
+- `MAX_TERMS: usize = 16`
+- `VPK_LEN: usize = 1184` / `HOLDER_KEY_LEN: usize = 1184` (ML-KEM-768 encapsulation key)
+- `DEFAULT_FEE_BPS: u16 = 250` (2.5% protocol fee out of `BPS_DENOMINATOR = 10_000`)
 - `TIME_WINDOW_MS: u64 = 600_000` (10 minutes; bounded validity window `[now, now + TIME_WINDOW_MS)`)
 - `REGISTRY_NFT_TRANSFER_HOOK_TAG: u8 = 3` (variant index of `names_core::Message::NftTransferHook`)
 
@@ -65,6 +74,13 @@ pub struct Config {
     pub version: u8,                        // 3
     pub admin: AccountId,                   // 32 bytes
     pub authorities: Vec<AuthorizedProgram>,// u32 len + entries
+    pub treasury: AccountId,                // 32 bytes (LNS treasury)
+    pub fee_bps: u16,                       // 2 bytes LE (default 250 = 2.5%)
+}
+
+pub struct Term {
+    pub duration_ms: u64,                   // 8 bytes LE (> 0)
+    pub price: u128,                        // 16 bytes LE
 }
 
 pub enum Payee {
@@ -91,6 +107,8 @@ pub struct NftRecord {
     pub expires: u64,                       // 8 bytes LE (u64::MAX for non-expiring)
     pub frozen: bool,                       // 1 byte (authority freeze flag)
     pub deed_account: Option<AccountId>,    // 1 + [32] bytes (private deed PDA while shielded)
+    pub holder_key: Vec<u8>,                // u32 len + bytes (1,184 B ML-KEM-768 pk on gated tickets; empty otherwise)
+    pub ask: Option<u128>,                  // 1 + [16] bytes LE (optional resale ask price)
 }
 
 pub struct PrivateDeed {
@@ -109,6 +127,28 @@ pub struct CollectionRecord {
     pub supply: u32,                        // 4 bytes LE
     pub minted: u32,                        // 4 bytes LE
     pub content: Vec<u8>,
+    pub gated: bool,                        // 1 byte
+    pub terms: Vec<Term>,                   // u32 len + Term entries (1..=16 when gated)
+    pub head_commit: [u8; 32],              // 32 bytes (SHA-256("lns-gate/v1/head" || K_head))
+    pub head_epoch: u32,                    // 4 bytes LE
+}
+
+pub enum OfferTarget {
+    Collection { collection_id: [u8; 32], term_index: u8 }, // 0x00 || 32 || 1
+    Token { token_id: [u8; 32] },                           // 0x01 || 32
+}
+
+pub struct OfferRecord {
+    pub version: u8,                        // 3
+    pub offer_id: [u8; 32],                 // 32 bytes
+    pub target: OfferTarget,
+    pub price: u128,                        // 16 bytes LE
+    pub owner: [u8; 32],                    // 32 bytes
+    pub buyer: [u8; 32],                    // 32 bytes
+    pub holder_key: Vec<u8>,                // u32 len + 1,184 bytes
+    pub refund: AccountId,                  // 32 bytes
+    pub expires_at: u64,                    // 8 bytes LE
+    pub nonce: u64,                         // 8 bytes LE
 }
 ```
 
@@ -128,14 +168,21 @@ pub struct CollectionRecord {
 
 | Tag | Variant | Fields | Notes |
 |---:|---|---|---|
-| `0` | `CreateCollection` | `collection_id, payee, price, supply, content` | Refuses `collection_id` reserved by any authority in `Config`. |
-| `1` | `MintFromCollection` | `collection_id, serial, price, payee, payee_opening, owner` | If `price > 0`, requires native balance grant on `signer` and emits `native_token::Message::Transfer`. |
+| `0` | `CreateCollection` | `collection_id, payee, price, supply, content, gated, terms` | Refuses `collection_id` reserved by any authority in `Config`. Gated collections require `1..=16` positive-duration terms and `price == 0`. |
+| `1` | `MintFromCollection` | `collection_id, serial, price, payee, payee_opening, owner, treasury, fee_bps` | Refused on gated collections. If `price > 0`, splits `fee_bps` to `treasury` and remainder to `payee` (verified against `Config`). |
 | `2` | `Mint` | `token_id, owner, content, sealed` | Mints an unlinked one-off (`expires = u64::MAX`, `frozen = false`, `shielded = false`). |
-| `3` | `Transfer` | `token_id, new_owner, sealed, now, linked_target` | Unlinked: `linked_target = None`. Linked: `linked_target = Some(linked.target)`, `now = Some(t)`, checks `t < expires`, bounds `[t, t + TIME_WINDOW_MS)`, emits `RegistryTransferHook`. Refuses if `shielded` or `frozen`. |
+| `3` | `Transfer` | `token_id, new_owner, sealed, now, linked_target, holder_key` | Gated tickets require `holder_key`, non-empty `sealed`, and `now < expires`; clears `ask`. Linked tokens require `linked_target`, `now < expires`, and emit `RegistryTransferHook`. Refuses house tickets, `shielded`, or `frozen`. |
 | `4` | `Burn` | `token_id` | Unlinked, unshielded, unfrozen tokens only. Refused on linked tokens. |
 | `5` | `Shield` | `token_id, deed_account` | Unlinked, unshielded, unfrozen tokens only. Writes `PrivateDeed` to private PDA `deed_account` via `private_seed_grant`. |
 | `6` | `Unshield` | `token_id, deed_account` | Unlinked, shielded tokens only. Clears `PrivateDeed` in `deed_account`. |
-| `7` | `Configure` | `admin, authorities` | First call requires `signer == admin`; updates require `signer == existing.admin`. Rejects duplicate programs or duplicate reserved collection IDs. |
+| `7` | `Configure` | `admin, authorities, treasury, fee_bps` | First call requires `signer == admin`; updates require `signer == existing.admin`. Rejects duplicate programs, duplicate reserved collection IDs, or `fee_bps > 10_000`. |
+| `8` | `MakeOffer` | `target, price, owner, holder_key, refund, expires_at, nonce` | Escrows `price` into public `offer_pda`; validates collection/token target; stores `OfferRecord`. |
+| `9` | `CancelOffer` | `offer_id, now` | Buyer anytime (`now: None`) or anyone at/after `expires_at` (`now: Some(t)` with bounded window). Consumes offer and refunds full `price` to `refund`. |
+| `10` | `MintHouseTicket` | `collection_id, holder_key` | Creator only; one per gated collection (`house_ticket_token_id`, serial 0); non-transferable and non-sellable. |
+| `11` | `AcceptOffer` | `offer_id, target, sealed, pay_to, treasury, fee_bps, now` | Box office (creator) mints next serial (`expires = now + term.duration_ms`) or holder transfers; requires non-empty `sealed`; pays `(100% - fee_bps)` to `pay_to` and `fee_bps` to `treasury`; consumes offer; bounded `now`. |
+| `12` | `SetAsk` | `token_id, ask` | Holder sets or clears optional resale ask price (refused on house ticket, shielded, or frozen). |
+| `13` | `Renew` | `token_id, collection_id, term_index, price, payee, payee_opening, treasury, fee_bps, now` | Holder pays term price (split to `payee` + `treasury`); sets `expires = max(expires, now) + duration_ms`; bounded `now`. |
+| `14` | `SetHeadCommit` | `collection_id, epoch, commit` | Creator advances `head_epoch` (strictly increasing) and sets non-zero `head_commit`. |
 
 ### 4.2 `AuthorityOp` Variants (`0x02 || tag || fields`)
 

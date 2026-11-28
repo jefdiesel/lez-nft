@@ -33,10 +33,12 @@ use lee_core::{
     program::PdaSeed,
 };
 use lez_nft_core::{
-    AuthorityOp, AuthorizedProgram, CollectionId, CollectionRecord, Effect, Instruction,
-    LinkedAuthority, Message, NftRecord, Payee, TokenId, collection_address,
-    collection_seed, config_address, config_seed, deed_address, deed_seed, linked_owner_tag,
-    owner_tag, record_owner_tag, serial_token_id, token_address, token_seed,
+    AuthorityOp, AuthorizedProgram, CollectionId, CollectionRecord, Config, DEFAULT_FEE_BPS,
+    Effect, HOLDER_KEY_LEN, Instruction, LinkedAuthority, Message, NftRecord, OfferId, OfferRecord,
+    OfferTarget, Payee, Term, TokenId, collection_address, collection_seed, compute_fee_split,
+    config_address, config_seed, deed_address, deed_seed, derive_offer_id, house_ticket_token_id,
+    linked_owner_tag, offer_address, offer_seed, offer_token_id, owner_tag, record_owner_tag,
+    serial_token_id, token_address, token_seed,
 };
 use sequencer_service_rpc::SequencerClient;
 use serde_json::{Value, json};
@@ -114,7 +116,7 @@ enum Command {
         account: Option<String>,
     },
 
-    /// Initialize or update program config (authorized linked authorities such as LNS).
+    /// Initialize or update program config (authorized linked authorities, treasury, fee).
     Configure {
         /// Admin account (must sign on initial configure).
         #[arg(long, default_value = "public", help = FROM_HELP)]
@@ -125,22 +127,34 @@ enum Command {
         /// Authorized linking program IDs (`<program_id>` or `<program_id>:<collection_id_hex>`).
         #[arg(long = "authority")]
         authorities: Vec<String>,
+        /// Treasury account receiving the protocol fee (defaults to admin).
+        #[arg(long)]
+        treasury: Option<String>,
+        /// Protocol fee rate in basis points (default 250 = 2.5%).
+        #[arg(long, default_value_t = DEFAULT_FEE_BPS)]
+        fee_bps: u16,
     },
 
-    /// Open a collection for sale.
+    /// Open a collection for sale (ordinary or gated ticket collection).
     Create {
         /// The collection's content: JSON text, or @file.
         #[arg(long)]
         content: String,
         #[arg(long)]
         supply: u32,
-        /// Price per token in the native token's base units; 0 is free.
+        /// Price per token in the native token's base units; 0 is free (must be 0 for --gated).
         #[arg(long, default_value_t = 0)]
         price: u128,
         /// Who receives payments: a public account, a receive code, or `private`
         /// for this wallet's first private account (default: the first public account).
         #[arg(long)]
         payee: Option<String>,
+        /// Create a gated ticket collection (refuses direct MintFromCollection; uses terms + box office).
+        #[arg(long)]
+        gated: bool,
+        /// Renewable subscription terms for `--gated`: `<duration_ms>:<price>` (repeatable).
+        #[arg(long = "term")]
+        terms: Vec<String>,
         #[arg(long, default_value = "public", help = FROM_HELP)]
         from: String,
         /// Send to an address even if nothing shows it is real.
@@ -220,19 +234,114 @@ enum Command {
     },
 
     /// Give a token away. A sealed token is resealed to the new owner, who must
-    /// be given as a receive code. For a linked LNS token, pass any extra registry
-    /// PDAs required by `NftTransferHook` via `--registry-actor`.
+    /// be given as a receive code. For a gated ticket, pass the receiver's
+    /// 1,184-byte ML-KEM-768 `--holder-key` (hex) and `--sealed` (hex or @file).
+    /// For a linked LNS token, pass any extra registry PDAs via `--registry-actor`.
     Transfer {
         #[arg(long, value_parser = parse_hex32)]
         token_id: [u8; 32],
         #[arg(long)]
         to: String,
+        /// Receiver's 1,184-byte ML-KEM-768 holder public key (hex), required for gated tickets.
+        #[arg(long)]
+        holder_key: Option<String>,
+        /// Explicit sealed key wrap (hex or @file) for gated ticket gifts.
+        #[arg(long)]
+        sealed: Option<String>,
         /// Extra public registry actor accounts to declare (e.g. settings, page, market bucket).
         #[arg(long = "registry-actor")]
         registry_actors: Vec<AccountId>,
         /// Send to an address even if nothing shows it is real.
         #[arg(long)]
         force: bool,
+    },
+
+    /// Creator-only: mint the single non-transferable house ticket for a gated collection.
+    MintHouseTicket {
+        #[arg(long, value_parser = parse_hex32)]
+        collection: [u8; 32],
+        /// Box-office 1,184-byte ML-KEM-768 public key (hex).
+        #[arg(long)]
+        holder_key: String,
+        #[arg(long, default_value = "public", help = FROM_HELP)]
+        from: String,
+    },
+
+    /// Buyer: escrow an offer for a gated first sale (`--collection` + `--term`) or resale (`--token-id`).
+    MakeOffer {
+        #[arg(long, value_parser = parse_hex32)]
+        collection: Option<[u8; 32]>,
+        #[arg(long, default_value_t = 0)]
+        term: u8,
+        #[arg(long, value_parser = parse_hex32)]
+        token_id: Option<[u8; 32]>,
+        #[arg(long)]
+        price: u128,
+        /// Fresh 1,184-byte ML-KEM-768 holder public key (hex).
+        #[arg(long)]
+        holder_key: String,
+        /// Fresh public account to receive a refund if cancelled or expired.
+        #[arg(long)]
+        refund: Option<String>,
+        /// Offer validity duration in milliseconds (default 1 hour).
+        #[arg(long, default_value_t = 3_600_000)]
+        expires_in_ms: u64,
+        #[arg(long, default_value_t = 0)]
+        nonce: u64,
+        #[arg(long, default_value = "private", help = FROM_HELP)]
+        from: String,
+    },
+
+    /// Cancel an open offer (buyer anytime, or anyone after `expires_at`) and refund to `refund`.
+    CancelOffer {
+        #[arg(long, value_parser = parse_hex32)]
+        offer_id: [u8; 32],
+        #[arg(long, default_value = "public", help = FROM_HELP)]
+        from: String,
+    },
+
+    /// Box office (creator) or ticket holder: accept an offer with wrapped key handover in `sealed`.
+    AcceptOffer {
+        #[arg(long, value_parser = parse_hex32)]
+        offer_id: [u8; 32],
+        /// Wrapped content key (hex or @file), required for settlement.
+        #[arg(long)]
+        sealed: String,
+        /// Fresh public account receiving net proceeds (97.5%).
+        #[arg(long)]
+        pay_to: Option<String>,
+        #[arg(long, default_value = "public", help = FROM_HELP)]
+        from: String,
+    },
+
+    /// Ticket holder: set or clear (`--clear`) a resale ask price.
+    SetAsk {
+        #[arg(long, value_parser = parse_hex32)]
+        token_id: [u8; 32],
+        #[arg(long)]
+        ask: Option<u128>,
+    },
+
+    /// Ticket holder: renew a gated ticket for `terms[term]` (pays term price with 2.5% fee split).
+    Renew {
+        #[arg(long, value_parser = parse_hex32)]
+        token_id: [u8; 32],
+        #[arg(long, default_value_t = 0)]
+        term: u8,
+        #[arg(long, default_value = "private", help = FROM_HELP)]
+        from: String,
+    },
+
+    /// Collection creator: advance `head_epoch` and commit `SHA-256("lns-gate/v1/head" || K_head)`.
+    SetHeadCommit {
+        #[arg(long, value_parser = parse_hex32)]
+        collection: [u8; 32],
+        #[arg(long)]
+        epoch: u32,
+        #[arg(long, value_parser = parse_hex32)]
+        commit: [u8; 32],
+        #[arg(long, default_value = "public", help = FROM_HELP)]
+        from: String,
     },
 
     /// Destroy an unlinked token.
@@ -298,6 +407,37 @@ fn parse_authority(s: &str) -> Result<AuthorizedProgram> {
             program: parse_account(s)?,
             collection_id: None,
         })
+    }
+}
+
+fn parse_term(s: &str) -> Result<Term> {
+    let (dur, price) = s
+        .split_once(':')
+        .ok_or_else(|| anyhow!("term must be `<duration_ms>:<price>`, got {s}"))?;
+    let duration_ms: u64 = dur
+        .parse()
+        .map_err(|e| anyhow!("invalid term duration_ms {dur}: {e}"))?;
+    let price: u128 = price
+        .parse()
+        .map_err(|e| anyhow!("invalid term price {price}: {e}"))?;
+    Ok(Term { duration_ms, price })
+}
+
+fn parse_holder_key_hex(s: &str) -> Result<Vec<u8>> {
+    let bytes = hex::decode(s.trim()).context("holder_key must be hex")?;
+    if bytes.len() != HOLDER_KEY_LEN {
+        bail!(
+            "holder_key must be {HOLDER_KEY_LEN} bytes, got {}",
+            bytes.len()
+        );
+    }
+    Ok(bytes)
+}
+
+fn read_bytes_or_hex(value: &str) -> Result<Vec<u8>> {
+    match value.strip_prefix('@') {
+        Some(path) => std::fs::read(path).with_context(|| format!("reading {path}")),
+        None => hex::decode(value.trim()).context("expected hex bytes or @file"),
     }
 }
 
@@ -695,6 +835,26 @@ impl Client {
         ))
     }
 
+    async fn config(&self) -> Result<Option<Config>> {
+        let bytes = self.actor_state(config_address(&self.program)).await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            borsh::from_slice(&bytes).context("the config account does not hold a valid Config")?,
+        ))
+    }
+
+    async fn offer(&self, id: &OfferId) -> Result<Option<OfferRecord>> {
+        let bytes = self.actor_state(offer_address(&self.program, id)).await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            borsh::from_slice(&bytes).context("the offer account does not hold a valid OfferRecord")?,
+        ))
+    }
+
     fn holder(&self, record: &NftRecord) -> Option<AccountId> {
         self.public_accounts()
             .into_iter()
@@ -838,6 +998,8 @@ impl Client {
             "expires": record.expires,
             "frozen": record.frozen,
             "deed_account": record.deed_account.map(|a| a.to_string()),
+            "holder_key": (!record.holder_key.is_empty()).then(|| hex::encode(&record.holder_key)),
+            "ask": record.ask.map(|a| a.to_string()),
             "sealed": sealed,
             "readable": opened.is_some(),
             "content": opened.as_deref().map(content_value),
@@ -920,6 +1082,15 @@ impl Client {
                             | Instruction::Transfer { token_id, .. } => {
                                 token(&token_id);
                             }
+                            Instruction::MintHouseTicket { collection_id, .. } => {
+                                token(&house_ticket_token_id(&collection_id));
+                            }
+                            Instruction::AcceptOffer {
+                                offer_id, target, ..
+                            } => match target {
+                                OfferTarget::Collection { .. } => token(&offer_token_id(&offer_id)),
+                                OfferTarget::Token { token_id } => token(&token_id),
+                            },
                             _ => {}
                         }
                     }
@@ -991,6 +1162,13 @@ impl Client {
             "supply": record.supply,
             "minted": record.minted,
             "sold_out": record.minted >= record.supply,
+            "gated": record.gated,
+            "terms": record.terms.iter().map(|t| json!({
+                "duration_ms": t.duration_ms,
+                "price": t.price.to_string(),
+            })).collect::<Vec<_>>(),
+            "head_epoch": record.head_epoch,
+            "head_commit": hex::encode(record.head_commit),
             "mine": mine.map(|account| account_label(self, account)),
             "content": content_value(&record.content),
         })
@@ -1145,6 +1323,8 @@ async fn run(cli: Cli) -> Result<Value> {
             from,
             admin,
             authorities,
+            treasury,
+            fee_bps,
         } => {
             let mut client = Client::open(&cli.rpc, program, true).await?;
             let signer = client.signer(&from).await?;
@@ -1152,11 +1332,20 @@ async fn run(cli: Cli) -> Result<Value> {
                 Some(a) => parse_account(&a)?,
                 None => signer,
             };
+            let treasury = match treasury {
+                Some(t) => parse_account(&t)?,
+                None => admin,
+            };
             let authorities: Vec<AuthorizedProgram> = authorities
                 .iter()
                 .map(|s| parse_authority(s))
                 .collect::<Result<_>>()?;
-            let instruction = Instruction::Configure { admin, authorities };
+            let instruction = Instruction::Configure {
+                admin,
+                authorities,
+                treasury,
+                fee_bps,
+            };
             let mentions = vec![
                 client
                     .signer_identity(signer)
@@ -1166,7 +1355,13 @@ async fn run(cli: Cli) -> Result<Value> {
             let (tx, block) = client
                 .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
                 .await?;
-            Ok(json!({ "admin": admin.to_string(), "tx": tx, "block": block }))
+            Ok(json!({
+                "admin": admin.to_string(),
+                "treasury": treasury.to_string(),
+                "fee_bps": fee_bps,
+                "tx": tx,
+                "block": block,
+            }))
         }
 
         Command::Create {
@@ -1174,19 +1369,30 @@ async fn run(cli: Cli) -> Result<Value> {
             supply,
             price,
             payee,
+            gated,
+            terms,
             from,
             force,
         } => {
             let mut client = Client::open(&cli.rpc, program, true).await?;
             let creator = client.signer(&from).await?;
-            let payee = match (price, payee.as_deref()) {
-                (0, _) => None,
-                (_, None | Some("public")) => Some(Payee::Public(client.signer("public").await?)),
-                (_, Some("private")) => {
+            let parsed_terms: Vec<Term> = terms
+                .iter()
+                .map(|t| parse_term(t))
+                .collect::<Result<_>>()?;
+            let needs_payee = if gated {
+                parsed_terms.iter().any(|t| t.price > 0)
+            } else {
+                price > 0
+            };
+            let payee = match (needs_payee, payee.as_deref()) {
+                (false, _) => None,
+                (true, None | Some("public")) => Some(Payee::Public(client.signer("public").await?)),
+                (true, Some("private")) => {
                     let account = client.signer("private").await?;
                     Some(client.own_payee(account)?)
                 }
-                (_, Some(given)) => {
+                (true, Some(given)) => {
                     let recipient = parse_recipient(given)?;
                     client.check_recipient(&recipient, force).await?;
                     match (recipient.npk, recipient.vpk) {
@@ -1209,6 +1415,8 @@ async fn run(cli: Cli) -> Result<Value> {
                 price,
                 supply,
                 content: read_arg(&content)?,
+                gated,
+                terms: parsed_terms,
             };
             let mentions = vec![
                 client
@@ -1220,7 +1428,12 @@ async fn run(cli: Cli) -> Result<Value> {
             let (tx, block) = client
                 .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
                 .await?;
-            Ok(json!({ "collection_id": hex::encode(collection_id), "tx": tx, "block": block }))
+            Ok(json!({
+                "collection_id": hex::encode(collection_id),
+                "gated": gated,
+                "tx": tx,
+                "block": block,
+            }))
         }
 
         Command::Collection { id } => {
@@ -1253,11 +1466,24 @@ async fn run(cli: Cli) -> Result<Value> {
                     .collection(&collection)
                     .await?
                     .ok_or_else(|| anyhow!("no collection {}", hex::encode(collection)))?;
+                if record.gated {
+                    bail!("gated collections cannot be bought directly; use `lez-nft make-offer --collection ...`");
+                }
                 if record.minted >= record.supply {
                     bail!("the collection is sold out ({} of {})", record.minted, record.supply);
                 }
                 let serial = record.minted + 1;
                 let token_id = serial_token_id(&collection, serial);
+
+                let (treasury, fee_bps) = if record.price > 0 {
+                    let cfg = client
+                        .config()
+                        .await?
+                        .ok_or_else(|| anyhow!("program config is not initialized; run `lez-nft configure` first"))?;
+                    (Some(cfg.treasury), cfg.fee_bps)
+                } else {
+                    (None, DEFAULT_FEE_BPS)
+                };
 
                 if record.price > 0 && client.is_private(buyer) {
                     client.wallet.sync_to_latest_block().await.ok();
@@ -1283,10 +1509,23 @@ async fn run(cli: Cli) -> Result<Value> {
                 let mut payee_opening = None;
                 let mut async_delivery = AsyncDelivery::default();
                 if record.price > 0 {
+                    mentions.push(client.pda_mention(config_seed()));
                     mentions.push(buyer_id.clone().balance());
+                    let (fee, _) = compute_fee_split(record.price, fee_bps);
+                    if fee > 0 {
+                        if let Some(treasury_acct) = treasury {
+                            if treasury_acct != buyer {
+                                mentions.push(
+                                    AccountIdentity::PublicNoSign(treasury_acct)
+                                        .balance()
+                                        .without_authorization(),
+                                );
+                            }
+                        }
+                    }
                     match &record.payee {
                         Some(Payee::Public(payee)) => {
-                            if *payee != buyer {
+                            if *payee != buyer && Some(*payee) != treasury {
                                 mentions.push(
                                     AccountIdentity::PublicNoSign(*payee)
                                         .balance()
@@ -1327,6 +1566,8 @@ async fn run(cli: Cli) -> Result<Value> {
                     payee: record.payee.clone(),
                     payee_opening,
                     owner: recipient.as_ref().map(|r| owner_tag(&token_id, &r.account)),
+                    treasury,
+                    fee_bps,
                 };
                 match client
                     .send_message(mentions, &[], async_delivery, &instruction)
@@ -1468,6 +1709,8 @@ async fn run(cli: Cli) -> Result<Value> {
         Command::Transfer {
             token_id,
             to,
+            holder_key,
+            sealed: explicit_sealed,
             registry_actors,
             force,
         } => {
@@ -1487,7 +1730,13 @@ async fn run(cli: Cli) -> Result<Value> {
                 .ok_or_else(|| anyhow!("this wallet does not hold that token"))?;
             let recipient = parse_recipient(&to)?;
             client.check_recipient(&recipient, force).await?;
-            let sealed = if record.sealed.is_empty() {
+            let holder_key = holder_key
+                .as_deref()
+                .map(parse_holder_key_hex)
+                .transpose()?;
+            let sealed = if let Some(raw_sealed) = explicit_sealed.as_deref() {
+                Some(read_bytes_or_hex(raw_sealed)?)
+            } else if record.sealed.is_empty() {
                 None
             } else {
                 let vpk = recipient
@@ -1535,7 +1784,11 @@ async fn run(cli: Cli) -> Result<Value> {
                         Some(*target),
                     )
                 }
-                None => (owner_tag(&token_id, &recipient.account), None, None),
+                None => (
+                    owner_tag(&token_id, &recipient.account),
+                    (record.expires != u64::MAX).then(now_ms),
+                    None,
+                ),
             };
             let instruction = Instruction::Transfer {
                 token_id,
@@ -1543,11 +1796,407 @@ async fn run(cli: Cli) -> Result<Value> {
                 sealed,
                 now,
                 linked_target,
+                holder_key,
             };
             let (tx, block) = client
                 .send_message(mentions, &extra_programs, AsyncDelivery::default(), &instruction)
                 .await?;
             Ok(json!({ "token_id": hex::encode(token_id), "tx": tx, "block": block }))
+        }
+
+        Command::MintHouseTicket {
+            collection,
+            holder_key,
+            from,
+        } => {
+            let mut client = Client::open(&cli.rpc, program, true).await?;
+            let creator = client.signer(&from).await?;
+            let holder_key = parse_holder_key_hex(&holder_key)?;
+            let token_id = house_ticket_token_id(&collection);
+            let instruction = Instruction::MintHouseTicket {
+                collection_id: collection,
+                holder_key,
+            };
+            let mentions = vec![
+                client
+                    .signer_identity(creator)
+                    .select_program_actor_state(program),
+                client.pda_mention(collection_seed(&collection)),
+                client.pda_mention(token_seed(&token_id)),
+            ];
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
+            Ok(json!({
+                "collection_id": hex::encode(collection),
+                "token_id": hex::encode(token_id),
+                "tx": tx,
+                "block": block,
+            }))
+        }
+
+        Command::MakeOffer {
+            collection,
+            term,
+            token_id,
+            price,
+            holder_key,
+            refund,
+            expires_in_ms,
+            nonce,
+            from,
+        } => {
+            let mut client = Client::open(&cli.rpc, program, true).await?;
+            let buyer = client.signer(&from).await?;
+            let holder_key = parse_holder_key_hex(&holder_key)?;
+            let target = match (collection, token_id) {
+                (Some(collection_id), None) => OfferTarget::Collection {
+                    collection_id,
+                    term_index: term,
+                },
+                (None, Some(token_id)) => OfferTarget::Token { token_id },
+                _ => bail!("specify either --collection <hex> or --token-id <hex>, not both"),
+            };
+            let refund = match refund {
+                Some(r) => parse_account(&r)?,
+                None => client.signer("public").await?,
+            };
+            let expires_at = now_ms()
+                .checked_add(expires_in_ms)
+                .ok_or_else(|| anyhow!("offer expiry overflows u64"))?;
+            let offer_id = derive_offer_id(&target, &holder_key, &refund, nonce);
+            let offer_pda = offer_address(&program, &offer_id);
+
+            let buyer_id = client.signer_identity(buyer);
+            let mut mentions = vec![
+                buyer_id.clone().select_program_actor_state(program),
+                client.pda_mention(offer_seed(&offer_id)),
+            ];
+            match &target {
+                OfferTarget::Collection { collection_id, .. } => {
+                    mentions.push(client.pda_mention(collection_seed(collection_id)));
+                }
+                OfferTarget::Token { token_id } => {
+                    mentions.push(client.pda_mention(token_seed(token_id)));
+                }
+            }
+            if price > 0 {
+                mentions.push(buyer_id.balance());
+                mentions.push(
+                    AccountIdentity::PublicPda {
+                        program,
+                        seed: offer_seed(&offer_id),
+                    }
+                    .balance()
+                    .without_authorization(),
+                );
+            }
+            let instruction = Instruction::MakeOffer {
+                target,
+                price,
+                owner: None,
+                holder_key,
+                refund,
+                expires_at,
+                nonce,
+            };
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
+            Ok(json!({
+                "offer_id": hex::encode(offer_id),
+                "offer_address": offer_pda.to_string(),
+                "expires_at": expires_at,
+                "tx": tx,
+                "block": block,
+            }))
+        }
+
+        Command::CancelOffer { offer_id, from } => {
+            let mut client = Client::open(&cli.rpc, program, true).await?;
+            let signer = client.signer(&from).await?;
+            let offer = client
+                .offer(&offer_id)
+                .await?
+                .ok_or_else(|| anyhow!("no offer {}", hex::encode(offer_id)))?;
+            let is_buyer = lez_nft_core::offer_buyer_tag(&offer_id, &signer) == offer.buyer;
+            let now = (!is_buyer).then(now_ms);
+            let mut mentions = vec![
+                client
+                    .signer_identity(signer)
+                    .select_program_actor_state(program),
+                client.pda_mention(offer_seed(&offer_id)),
+            ];
+            if offer.price > 0 {
+                mentions.push(
+                    AccountIdentity::PublicPda {
+                        program,
+                        seed: offer_seed(&offer_id),
+                    }
+                    .balance()
+                    .without_authorization(),
+                );
+                mentions.push(
+                    AccountIdentity::PublicNoSign(offer.refund)
+                        .balance()
+                        .without_authorization(),
+                );
+            }
+            let instruction = Instruction::CancelOffer { offer_id, now };
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
+            Ok(json!({ "offer_id": hex::encode(offer_id), "tx": tx, "block": block }))
+        }
+
+        Command::AcceptOffer {
+            offer_id,
+            sealed,
+            pay_to,
+            from,
+        } => {
+            let mut client = Client::open(&cli.rpc, program, true).await?;
+            let signer = client.signer(&from).await?;
+            let offer = client
+                .offer(&offer_id)
+                .await?
+                .ok_or_else(|| anyhow!("no offer {}", hex::encode(offer_id)))?;
+            let cfg = client
+                .config()
+                .await?
+                .ok_or_else(|| anyhow!("program config is not initialized"))?;
+            let sealed_bytes = read_bytes_or_hex(&sealed)?;
+            let pay_to = match pay_to {
+                Some(p) => parse_account(&p)?,
+                None => client.signer("public").await?,
+            };
+            let now = now_ms();
+            let mut mentions = vec![
+                client
+                    .signer_identity(signer)
+                    .select_program_actor_state(program),
+                client.pda_mention(offer_seed(&offer_id)),
+            ];
+            let minted_token_id = match &offer.target {
+                OfferTarget::Collection { collection_id, .. } => {
+                    let tid = offer_token_id(&offer_id);
+                    mentions.push(client.pda_mention(collection_seed(collection_id)));
+                    mentions.push(client.pda_mention(token_seed(&tid)));
+                    tid
+                }
+                OfferTarget::Token { token_id } => {
+                    mentions.push(client.pda_mention(token_seed(token_id)));
+                    *token_id
+                }
+            };
+            if offer.price > 0 {
+                mentions.push(client.pda_mention(config_seed()));
+                mentions.push(
+                    AccountIdentity::PublicPda {
+                        program,
+                        seed: offer_seed(&offer_id),
+                    }
+                    .balance()
+                    .without_authorization(),
+                );
+                let (fee, net) = compute_fee_split(offer.price, cfg.fee_bps);
+                if net > 0 {
+                    mentions.push(
+                        AccountIdentity::PublicNoSign(pay_to)
+                            .balance()
+                            .without_authorization(),
+                    );
+                }
+                if fee > 0 && cfg.treasury != pay_to {
+                    mentions.push(
+                        AccountIdentity::PublicNoSign(cfg.treasury)
+                            .balance()
+                            .without_authorization(),
+                    );
+                }
+            }
+            let instruction = Instruction::AcceptOffer {
+                offer_id,
+                target: offer.target,
+                sealed: sealed_bytes,
+                pay_to,
+                treasury: cfg.treasury,
+                fee_bps: cfg.fee_bps,
+                now,
+            };
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
+            Ok(json!({
+                "offer_id": hex::encode(offer_id),
+                "token_id": hex::encode(minted_token_id),
+                "tx": tx,
+                "block": block,
+            }))
+        }
+
+        Command::SetAsk { token_id, ask } => {
+            let mut client = Client::open(&cli.rpc, program, true).await?;
+            let record = client
+                .token(&token_id)
+                .await?
+                .ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
+            let owner = client
+                .holder(&record)
+                .ok_or_else(|| anyhow!("this wallet does not hold that token"))?;
+            let instruction = Instruction::SetAsk { token_id, ask };
+            let mentions = vec![
+                client
+                    .signer_identity(owner)
+                    .select_program_actor_state(program),
+                client.pda_mention(token_seed(&token_id)),
+            ];
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
+            Ok(json!({
+                "token_id": hex::encode(token_id),
+                "ask": ask.map(|a| a.to_string()),
+                "tx": tx,
+                "block": block,
+            }))
+        }
+
+        Command::Renew {
+            token_id,
+            term,
+            from,
+        } => {
+            let mut client = Client::open(&cli.rpc, program, true).await?;
+            let signer = client.signer(&from).await?;
+            let record = client
+                .token(&token_id)
+                .await?
+                .ok_or_else(|| anyhow!("no token {}", hex::encode(token_id)))?;
+            let (collection_id, _) = record
+                .collection
+                .ok_or_else(|| anyhow!("token does not belong to a collection"))?;
+            let coll = client
+                .collection(&collection_id)
+                .await?
+                .ok_or_else(|| anyhow!("no collection {}", hex::encode(collection_id)))?;
+            let term_spec = coll
+                .terms
+                .get(usize::from(term))
+                .ok_or_else(|| anyhow!("invalid term index {term}"))?;
+            let (treasury, fee_bps) = if term_spec.price > 0 {
+                let cfg = client
+                    .config()
+                    .await?
+                    .ok_or_else(|| anyhow!("program config is not initialized"))?;
+                (Some(cfg.treasury), cfg.fee_bps)
+            } else {
+                (None, DEFAULT_FEE_BPS)
+            };
+            let signer_id = client.signer_identity(signer);
+            let mut mentions = vec![
+                signer_id.clone().select_program_actor_state(program),
+                client.pda_mention(collection_seed(&collection_id)),
+                client.pda_mention(token_seed(&token_id)),
+            ];
+            let mut payee_opening = None;
+            let mut async_delivery = AsyncDelivery::default();
+            if term_spec.price > 0 {
+                mentions.push(client.pda_mention(config_seed()));
+                mentions.push(signer_id.balance());
+                let (fee, _) = compute_fee_split(term_spec.price, fee_bps);
+                if fee > 0 {
+                    if let Some(treasury_acct) = treasury {
+                        if treasury_acct != signer {
+                            mentions.push(
+                                AccountIdentity::PublicNoSign(treasury_acct)
+                                    .balance()
+                                    .without_authorization(),
+                            );
+                        }
+                    }
+                }
+                match &coll.payee {
+                    Some(Payee::Public(payee)) => {
+                        if *payee != signer && Some(*payee) != treasury {
+                            mentions.push(
+                                AccountIdentity::PublicNoSign(*payee)
+                                    .balance()
+                                    .without_authorization(),
+                            );
+                        }
+                    }
+                    Some(Payee::Private { npk, vpk }) => {
+                        let opening = random32();
+                        payee_opening = Some(opening);
+                        let vpk = ViewingPublicKey::from_bytes(vpk.clone())
+                            .map_err(|e| anyhow!("collection payee vpk does not decode: {e:?}"))?;
+                        let dest = AccountMention {
+                            address_openings: BTreeSet::from([opening]),
+                            ..AccountIdentity::PrivateForeign {
+                                npk: NullifierPublicKey(*npk),
+                                vpk,
+                                kind: PrivateAccountKind::Regular,
+                            }
+                            .balance()
+                        };
+                        let (_, mut delivery) = if client.is_private(signer) {
+                            client.wallet.seal_destination(dest)?
+                        } else {
+                            client.wallet.async_destination(dest)?
+                        };
+                        delivery.promotions.listed_only = true;
+                        async_delivery = delivery;
+                    }
+                    None => {}
+                }
+            }
+            let instruction = Instruction::Renew {
+                token_id,
+                collection_id,
+                term_index: term,
+                price: term_spec.price,
+                payee: coll.payee,
+                payee_opening,
+                treasury,
+                fee_bps,
+                now: now_ms(),
+            };
+            let (tx, block) = client
+                .send_message(mentions, &[], async_delivery, &instruction)
+                .await?;
+            Ok(json!({ "token_id": hex::encode(token_id), "tx": tx, "block": block }))
+        }
+
+        Command::SetHeadCommit {
+            collection,
+            epoch,
+            commit,
+            from,
+        } => {
+            let mut client = Client::open(&cli.rpc, program, true).await?;
+            let creator = client.signer(&from).await?;
+            let instruction = Instruction::SetHeadCommit {
+                collection_id: collection,
+                epoch,
+                commit,
+            };
+            let mentions = vec![
+                client
+                    .signer_identity(creator)
+                    .select_program_actor_state(program),
+                client.pda_mention(collection_seed(&collection)),
+            ];
+            let (tx, block) = client
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
+                .await?;
+            Ok(json!({
+                "collection_id": hex::encode(collection),
+                "epoch": epoch,
+                "commit": hex::encode(commit),
+                "tx": tx,
+                "block": block,
+            }))
         }
 
         Command::Burn { token_id } => {

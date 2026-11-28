@@ -52,8 +52,16 @@ pub const MAX_SEALED_LEN: usize = 8 * 1024;
 pub const MAX_SUPPLY: u32 = 1_000_000;
 /// Maximum number of linked authority programs registered in [`Config`].
 pub const MAX_AUTHORITIES: usize = 32;
-/// Bytes in a private account's viewing public key (ML-KEM-768).
+/// Maximum number of renewable subscription terms on a gated collection.
+pub const MAX_TERMS: usize = 16;
+/// Bytes in a private account's viewing public key or a ticket holder key (ML-KEM-768).
 pub const VPK_LEN: usize = ViewingPublicKey::LEN;
+/// Bytes in a gated ticket's per-holding ML-KEM-768 public key.
+pub const HOLDER_KEY_LEN: usize = VPK_LEN;
+/// Default protocol fee rate on every sale and renewal (2.5% = 250 bps).
+pub const DEFAULT_FEE_BPS: u16 = 250;
+/// Basis-point denominator (100% = 10,000 bps).
+pub const BPS_DENOMINATOR: u128 = 10_000;
 /// Timestamp validity window width in milliseconds (10 minutes), matching LNS.
 pub const TIME_WINDOW_MS: u64 = 10 * 60 * 1000;
 
@@ -64,14 +72,22 @@ const TOKEN_SEED_DOMAIN: &[u8] = b"lez-nft/v3/token/";
 const COLLECTION_SEED_DOMAIN: &[u8] = b"lez-nft/v3/collection/";
 const CONFIG_SEED_DOMAIN: &[u8] = b"lez-nft/v3/config";
 const DEED_SEED_DOMAIN: &[u8] = b"lez-nft/v3/deed/";
+const OFFER_SEED_DOMAIN: &[u8] = b"lez-nft/v3/offer/";
+const OFFER_ID_DOMAIN: &[u8] = b"lez-nft/v3/offer-id/";
+const OFFER_TOKEN_DOMAIN: &[u8] = b"lez-nft/v3/offer-token/";
+const OFFER_BUYER_DOMAIN: &[u8] = b"lez-nft/v3/offer-buyer";
+const HOUSE_TOKEN_DOMAIN: &[u8] = b"lez-nft/v3/house/";
 const SERIAL_DOMAIN: &[u8] = b"lez-nft/v3/serial/";
 const OWNER_TAG_DOMAIN: &[u8] = b"lez-nft/v3/owner";
 const CREATOR_TAG_DOMAIN: &[u8] = b"lez-nft/v3/creator";
 const LNS_OWNER_TAG_DOMAIN: &[u8] = b"logos-names/v5/owner";
 const LNS_COLLECTION_DOMAIN: &[u8] = b"logos-names/v8/collection/";
+const GATE_HEAD_COMMIT_DOMAIN: &[u8] = b"lns-gate/v1/head";
+const GATE_EPOCH_PREV_DOMAIN: &[u8] = b"lns-gate/v1/prev";
 
 pub type TokenId = [u8; 32];
 pub type CollectionId = [u8; 32];
+pub type OfferId = [u8; 32];
 pub type OwnerTag = [u8; 32];
 pub type NameId = [u8; 32];
 
@@ -149,6 +165,19 @@ pub struct Config {
     pub version: u8,
     pub admin: AccountId,
     pub authorities: Vec<AuthorizedProgram>,
+    /// LNS treasury account receiving the protocol fee on every sale and renewal.
+    pub treasury: AccountId,
+    /// Protocol fee rate in basis points (250 = 2.5%).
+    pub fee_bps: u16,
+}
+
+/// A renewable subscription term on a gated ticket collection (e.g., 30 days or 1 year).
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Term {
+    /// Term length in milliseconds (must be > 0).
+    pub duration_ms: u64,
+    /// Price in native token base units.
+    pub price: u128,
 }
 
 /// A minted token stored at [`token_address`].
@@ -160,7 +189,7 @@ pub struct NftRecord {
     /// `linked.is_some()`, else `owner_tag(&token_id, account)`.
     pub owner: OwnerTag,
     /// The collection it was minted from and its serial (0 for authority-minted
-    /// deeds, 1..=supply for collection mints); `None` for a one-off.
+    /// deeds and house tickets, 1..=supply for collection mints); `None` for a one-off.
     pub collection: Option<(CollectionId, u32)>,
     /// The token's own content (JSON metadata by convention, or ciphertext when
     /// `sealed` is non-empty). Empty for ordinary collection tokens.
@@ -172,13 +201,18 @@ pub struct NftRecord {
     /// `true` while custody is mirrored in a private LP-0001 [`PrivateDeed`] PDA.
     pub shielded: bool,
     /// Expiry timestamp in ms (`u64::MAX` for non-expiring / permanent tokens).
-    /// When `now >= expires`, linked transfers are refused (frozen during/after grace).
+    /// When `now >= expires`, transfers and resales are refused until renewed.
     pub expires: u64,
     /// Explicit authority freeze flag (independent of `expires`).
     pub frozen: bool,
     /// The private LP-0001 deed PDA while `shielded`, so a later unshield or
     /// refresh needs no account from the caller; `None` otherwise.
     pub deed_account: Option<AccountId>,
+    /// Fresh ML-KEM-768 public key (1,184 bytes) for gated tickets; empty on
+    /// ordinary tokens. Unlinkable to the holder's account or viewing key.
+    pub holder_key: Vec<u8>,
+    /// Optional resale ask price in native token base units (set by holder).
+    pub ask: Option<u128>,
 }
 
 /// Private deed stored inside a private PDA (`deed_address`) for LP-0001
@@ -205,6 +239,49 @@ pub struct CollectionRecord {
     pub minted: u32,
     /// Shared by every token in the collection: JSON by convention.
     pub content: Vec<u8>,
+    /// When `true`, direct `MintFromCollection` is refused and tickets are sold
+    /// via `MakeOffer` + box-office `AcceptOffer` with key handover in `sealed`.
+    pub gated: bool,
+    /// Subscription terms for gated collections (e.g., 30d and 1y); empty otherwise.
+    pub terms: Vec<Term>,
+    /// `SHA-256("lns-gate/v1/head" || K_head)` committing to the current epoch key.
+    pub head_commit: [u8; 32],
+    /// Monotonic epoch number corresponding to `head_commit` (0 before first publish).
+    pub head_epoch: u32,
+}
+
+/// What an [`OfferRecord`] bids on.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum OfferTarget {
+    /// 0: First sale of a gated collection ticket for `terms[term_index]`.
+    Collection {
+        collection_id: CollectionId,
+        term_index: u8,
+    },
+    /// 1: Secondary resale of an existing gated ticket token.
+    Token { token_id: TokenId },
+}
+
+/// An escrowed offer stored at [`offer_address`]. Escrowed funds sit in the
+/// same public PDA's native token balance (`Actor::native_balance(offer_pda)`).
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct OfferRecord {
+    pub version: u8,
+    pub offer_id: OfferId,
+    pub target: OfferTarget,
+    pub price: u128,
+    /// `OwnerTag` that will own the ticket if accepted.
+    pub owner: OwnerTag,
+    /// `offer_buyer_tag(&offer_id, &buyer)` used to authorize early `CancelOffer`.
+    pub buyer: OwnerTag,
+    /// Buyer's fresh ML-KEM-768 public key (1,184 bytes) for wrapping the content key.
+    pub holder_key: Vec<u8>,
+    /// Fresh public account receiving the escrowed `price` on `CancelOffer`.
+    pub refund: AccountId,
+    /// Timestamp (ms) after which anyone may trigger `CancelOffer` to refund to `refund`.
+    pub expires_at: u64,
+    /// Caller-chosen nonce for offer uniqueness.
+    pub nonce: u64,
 }
 
 // ---------------------------------------------------------------- wire messages
@@ -242,11 +319,12 @@ pub enum Instruction {
         price: u128,
         supply: u32,
         content: Vec<u8>,
+        gated: bool,
+        terms: Vec<Term>,
     },
     /// 1: Mints the collection's next token, serial `serial`, to the signer or
-    /// `owner`. If `price > 0`, the transaction must also authorize
-    /// `(signer, NATIVE_TOKEN_PROGRAM_ID)` so the root can transfer `price` to
-    /// `payee.account(payee_opening)`.
+    /// `owner` (refused on gated collections). If `price > 0`, splits `fee_bps`
+    /// to `treasury` and the remainder to `payee.account(payee_opening)`.
     MintFromCollection {
         collection_id: CollectionId,
         serial: u32,
@@ -254,6 +332,8 @@ pub enum Instruction {
         payee: Option<Payee>,
         payee_opening: Option<[u8; 32]>,
         owner: Option<OwnerTag>,
+        treasury: Option<AccountId>,
+        fee_bps: u16,
     },
     /// 2: Mints a one-off unlinked token to the signer or `owner`.
     Mint {
@@ -263,20 +343,19 @@ pub enum Instruction {
         sealed: Vec<u8>,
     },
     /// 3: Transfers a token to `new_owner`.
-    /// - For unlinked tokens: `linked_target` MUST be `None`. `sealed`, if
-    ///   `Some`, replaces the sealed content key.
-    /// - For linked tokens: `linked_target` MUST be `Some(linked.target)` (so a
-    ///   private signer can compute `linked_owner_tag` inside the proof without
-    ///   revealing its `AccountId`), `now` MUST be `Some(t)` with
-    ///   `t < record.expires`, and `(token_pda, NFT)` synchronously notifies
-    ///   `(linked.record_actor, linked.program)` with [`RegistryTransferHook`].
-    /// Refused if `shielded` or `frozen`.
+    /// - For gated tickets: `holder_key` (1,184 B), non-empty `sealed`, and `now`
+    ///   (`now < expires`) are all required; `ask` is cleared.
+    /// - For linked tokens: `linked_target` MUST be `Some(linked.target)`,
+    ///   `now` MUST be `Some(t)` with `t < record.expires`, and `(token_pda, NFT)`
+    ///   synchronously notifies `(linked.record_actor, linked.program)`.
+    /// Refused if `shielded`, `frozen`, or a house ticket.
     Transfer {
         token_id: TokenId,
         new_owner: OwnerTag,
         sealed: Option<Vec<u8>>,
         now: Option<u64>,
         linked_target: Option<[u8; 32]>,
+        holder_key: Option<Vec<u8>>,
     },
     /// 4: Destroys an unlinked, unshielded, unfrozen token.
     /// Refused on linked tokens (must be burned via `AuthorityOp::Burn`).
@@ -301,6 +380,75 @@ pub enum Instruction {
     Configure {
         admin: AccountId,
         authorities: Vec<AuthorizedProgram>,
+        treasury: AccountId,
+        fee_bps: u16,
+    },
+    /// 8: Buyer escrows `price` into a new public [`OfferRecord`] PDA for either
+    /// a first sale (`OfferTarget::Collection`) or a resale (`OfferTarget::Token`).
+    MakeOffer {
+        target: OfferTarget,
+        price: u128,
+        /// Optional explicit recipient owner tag; defaults to the signer's tag
+        /// for `offer_token_id(&offer_id)` (first sale) or `token_id` (resale).
+        owner: Option<OwnerTag>,
+        holder_key: Vec<u8>,
+        refund: AccountId,
+        expires_at: u64,
+        nonce: u64,
+    },
+    /// 9: Cancels an open offer and refunds the escrowed `price` to `offer.refund`.
+    /// The buyer may cancel at any time (`now: None`); anyone may trigger a refund
+    /// at or after `offer.expires_at` (`now: Some(t)` with `t >= expires_at`).
+    CancelOffer {
+        offer_id: OfferId,
+        now: Option<u64>,
+    },
+    /// 10: Creator-only: mints the single non-transferable house ticket for a
+    /// gated collection (outside serials `1..=supply`), held by the box office
+    /// so it receives ring entries without holding the owner's chain seed.
+    MintHouseTicket {
+        collection_id: CollectionId,
+        holder_key: Vec<u8>,
+    },
+    /// 11: Settles an escrowed offer in one transaction: box office (as creator)
+    /// mints the next serial for `OfferTarget::Collection`, or current holder
+    /// transfers for `OfferTarget::Token`. Writes `owner`, `holder_key`, non-empty
+    /// `sealed`, and `expires`; pays `(100% - fee_bps)` to `pay_to` and `fee_bps`
+    /// to `treasury`; consumes the offer PDA. Bounded timestamp window `[now, now + 10m)`.
+    AcceptOffer {
+        offer_id: OfferId,
+        target: OfferTarget,
+        sealed: Vec<u8>,
+        pay_to: AccountId,
+        treasury: AccountId,
+        fee_bps: u16,
+        now: u64,
+    },
+    /// 12: Ticket holder sets or clears a resale ask price on their token.
+    SetAsk {
+        token_id: TokenId,
+        ask: Option<u128>,
+    },
+    /// 13: Ticket holder renews an active or expired gated ticket for `terms[term_index]`.
+    /// Splits `fee_bps` to `treasury` and the remainder to the collection payee, and
+    /// extends `expires = max(expires, now) + duration_ms`. Bounded `now`.
+    Renew {
+        token_id: TokenId,
+        collection_id: CollectionId,
+        term_index: u8,
+        price: u128,
+        payee: Option<Payee>,
+        payee_opening: Option<[u8; 32]>,
+        treasury: Option<AccountId>,
+        fee_bps: u16,
+        now: u64,
+    },
+    /// 14: Collection creator updates `head_epoch` and `head_commit` after publishing
+    /// a new gated content epoch.
+    SetHeadCommit {
+        collection_id: CollectionId,
+        epoch: u32,
+        commit: [u8; 32],
     },
 }
 
@@ -367,7 +515,8 @@ pub enum Effect {
     Mint(NftRecord),
     /// 3: Transfers a token; verifies owner, `!shielded`, `!frozen`, and if
     /// linked verifies `linked_target`, `now < expires`, bounds timestamp window,
-    /// and emits [`RegistryTransferHook`].
+    /// and emits [`RegistryTransferHook`]. For gated tickets, requires `holder_key`,
+    /// non-empty `sealed`, and `now < expires`.
     Transfer {
         token_id: TokenId,
         signer: OwnerTag,
@@ -375,6 +524,7 @@ pub enum Effect {
         new_owner: OwnerTag,
         sealed: Option<Vec<u8>>,
         now: Option<u64>,
+        holder_key: Option<Vec<u8>>,
     },
     /// 4: Empties an unlinked, unshielded, unfrozen token.
     Burn {
@@ -404,6 +554,8 @@ pub enum Effect {
         caller: AccountId,
         admin: AccountId,
         authorities: Vec<AuthorizedProgram>,
+        treasury: AccountId,
+        fee_bps: u16,
     },
     /// 11: Asserts `program` is registered in [`Config`] and `collection_id`
     /// matches any pinned collection for that authority.
@@ -413,6 +565,101 @@ pub enum Effect {
     },
     /// 12: Asserts `collection_id` is not reserved by any authority in [`Config`].
     RequireCollectionUnreserved { collection_id: CollectionId },
+    /// 13: Asserts `Config` is initialized and `(treasury, fee_bps)` match.
+    RequireFeeConfig {
+        treasury: AccountId,
+        fee_bps: u16,
+    },
+    /// 14: Asserts `collection_id` exists, matches `creator`, and (when `require_gated`)
+    /// is gated.
+    RequireCreator {
+        collection_id: CollectionId,
+        creator: OwnerTag,
+        require_gated: bool,
+    },
+    /// 15: Validates a first-sale offer against `CollectionRecord`.
+    ValidateCollectionOffer {
+        collection_id: CollectionId,
+        term_index: u8,
+        price: u128,
+    },
+    /// 16: Validates a resale offer against `NftRecord`.
+    ValidateTokenOffer { token_id: TokenId },
+    /// 17: Writes a new [`OfferRecord`] at `offer_address(NFT, offer_id)`.
+    CreateOffer(OfferRecord),
+    /// 18: Cancels an open offer and refunds escrow to `offer.refund`.
+    CancelOffer {
+        offer_id: OfferId,
+        caller_buyer: OwnerTag,
+        now: Option<u64>,
+    },
+    /// 19: Consumes an open offer, splits escrow to `pay_to` + `treasury`, and
+    /// dispatches [`Effect::AcceptFirstSale`] or [`Effect::AcceptResale`].
+    AcceptOffer {
+        offer_id: OfferId,
+        expected_target: OfferTarget,
+        signer: OwnerTag,
+        sealed: Vec<u8>,
+        pay_to: AccountId,
+        treasury: AccountId,
+        fee_bps: u16,
+        now: u64,
+    },
+    /// 20: Box-office first-sale step on `collection_pda`: verifies creator,
+    /// term price, supply, increments `minted`, and mints the new ticket.
+    AcceptFirstSale {
+        collection_id: CollectionId,
+        term_index: u8,
+        creator: OwnerTag,
+        offer_id: OfferId,
+        price: u128,
+        new_owner: OwnerTag,
+        holder_key: Vec<u8>,
+        sealed: Vec<u8>,
+        now: u64,
+    },
+    /// 21: Secondary resale step on `token_pda`: verifies holder, active/unshielded/
+    /// unfrozen gated ticket, writes new owner, `holder_key`, `sealed`, clears `ask`.
+    AcceptResale {
+        token_id: TokenId,
+        seller: OwnerTag,
+        new_owner: OwnerTag,
+        holder_key: Vec<u8>,
+        sealed: Vec<u8>,
+        now: u64,
+    },
+    /// 22: Holder updates `ask` on `token_pda`.
+    SetAsk {
+        token_id: TokenId,
+        signer: OwnerTag,
+        ask: Option<u128>,
+    },
+    /// 23: Verifies term price and payee on `collection_pda` and forwards
+    /// [`Effect::ExtendExpiry`] to `token_pda`.
+    RenewTicket {
+        collection_id: CollectionId,
+        token_id: TokenId,
+        signer: OwnerTag,
+        term_index: u8,
+        price: u128,
+        payee: Option<[u8; 32]>,
+        now: u64,
+    },
+    /// 24: Extends `record.expires = max(record.expires, now) + duration_ms` on `token_pda`.
+    ExtendExpiry {
+        token_id: TokenId,
+        collection_id: CollectionId,
+        signer: OwnerTag,
+        duration_ms: u64,
+        now: u64,
+    },
+    /// 25: Creator advances `head_epoch` and updates `head_commit` on `collection_pda`.
+    SetHeadCommit {
+        collection_id: CollectionId,
+        creator: OwnerTag,
+        epoch: u32,
+        commit: [u8; 32],
+    },
 }
 
 /// Wire payload matching `names_core::Message::NftTransferHook` (enum variant `3`).
@@ -500,6 +747,29 @@ pub struct FrozenUpdated {
 pub struct Configured {
     pub admin: AccountId,
 }
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct OfferCreated {
+    pub offer_id: OfferId,
+}
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct OfferCancelled {
+    pub offer_id: OfferId,
+}
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct OfferAccepted {
+    pub offer_id: OfferId,
+}
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct AskUpdated {
+    pub token_id: TokenId,
+    pub ask: Option<u128>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct HeadCommitUpdated {
+    pub collection_id: CollectionId,
+    pub epoch: u32,
+    pub commit: [u8; 32],
+}
 
 impl CollectionCreated {
     pub const SELECTOR_NAME: &str = "lez_nft::CollectionCreated";
@@ -527,6 +797,21 @@ impl FrozenUpdated {
 }
 impl Configured {
     pub const SELECTOR_NAME: &str = "lez_nft::Configured";
+}
+impl OfferCreated {
+    pub const SELECTOR_NAME: &str = "lez_nft::OfferCreated";
+}
+impl OfferCancelled {
+    pub const SELECTOR_NAME: &str = "lez_nft::OfferCancelled";
+}
+impl OfferAccepted {
+    pub const SELECTOR_NAME: &str = "lez_nft::OfferAccepted";
+}
+impl AskUpdated {
+    pub const SELECTOR_NAME: &str = "lez_nft::AskUpdated";
+}
+impl HeadCommitUpdated {
+    pub const SELECTOR_NAME: &str = "lez_nft::HeadCommitUpdated";
 }
 
 // ---------------------------------------------------------------- hashing & PDAs
@@ -656,6 +941,110 @@ pub fn creator_tag(collection_id: &CollectionId, account: &AccountId) -> OwnerTa
     hash_parts(&[CREATOR_TAG_DOMAIN, collection_id, account.value()])
 }
 
+/// Deterministic offer id from target, buyer holder key, refund account, and nonce.
+#[must_use]
+pub fn derive_offer_id(
+    target: &OfferTarget,
+    holder_key: &[u8],
+    refund: &AccountId,
+    nonce: u64,
+) -> OfferId {
+    hash_parts(&[
+        OFFER_ID_DOMAIN,
+        &to_bytes(target),
+        holder_key,
+        refund.value(),
+        &nonce.to_le_bytes(),
+    ])
+}
+
+/// The PDA seed for a public escrowed offer.
+#[must_use]
+pub fn offer_seed(offer_id: &OfferId) -> PdaSeed {
+    PdaSeed::new(hash_parts(&[OFFER_SEED_DOMAIN, offer_id]))
+}
+
+/// The on-chain account holding [`OfferRecord`] and its escrowed native balance.
+#[must_use]
+pub fn offer_address(program: &AccountId, offer_id: &OfferId) -> AccountId {
+    AccountId::for_public_pda(program, &offer_seed(offer_id))
+}
+
+/// Token id minted when a first-sale collection offer (`offer_id`) is accepted.
+/// Deterministic at `MakeOffer` time so the buyer can compute `owner_tag(&token_id, &buyer)`
+/// before the box office assigns the sequential serial.
+#[must_use]
+pub fn offer_token_id(offer_id: &OfferId) -> TokenId {
+    hash_parts(&[OFFER_TOKEN_DOMAIN, offer_id])
+}
+
+/// Buyer tag authenticating early `CancelOffer` before `expires_at`.
+#[must_use]
+pub fn offer_buyer_tag(offer_id: &OfferId, buyer: &AccountId) -> OwnerTag {
+    hash_parts(&[OFFER_BUYER_DOMAIN, offer_id, buyer.value()])
+}
+
+/// Deterministic token id for a gated collection's single non-transferable house ticket.
+#[must_use]
+pub fn house_ticket_token_id(collection_id: &CollectionId) -> TokenId {
+    hash_parts(&[HOUSE_TOKEN_DOMAIN, collection_id])
+}
+
+/// Returns `true` iff `record` is a collection's non-transferable box-office house ticket.
+#[must_use]
+pub fn is_house_ticket(record: &NftRecord) -> bool {
+    record.linked.is_none()
+        && record
+            .collection
+            .is_some_and(|(cid, serial)| serial == 0 && record.token_id == house_ticket_token_id(&cid))
+}
+
+/// Computes `(fee, net)` for `amount` at `fee_bps` basis points (out of 10,000).
+/// Always satisfies `fee + net == amount` without `u128` overflow.
+#[must_use]
+pub fn compute_fee_split(amount: u128, fee_bps: u16) -> (u128, u128) {
+    assert!(
+        u128::from(fee_bps) <= BPS_DENOMINATOR,
+        "fee_bps exceeds {BPS_DENOMINATOR}"
+    );
+    let bps = u128::from(fee_bps);
+    let fee = amount
+        .checked_mul(bps)
+        .map(|v| v / BPS_DENOMINATOR)
+        .unwrap_or_else(|| {
+            let q = amount / BPS_DENOMINATOR;
+            let r = amount % BPS_DENOMINATOR;
+            q * bps + (r * bps) / BPS_DENOMINATOR
+        });
+    (fee, amount - fee)
+}
+
+/// On-chain commitment to a gated content epoch key: `SHA-256("lns-gate/v1/head" || K)`.
+#[must_use]
+pub fn head_commit(key: &[u8; 32]) -> [u8; 32] {
+    hash_parts(&[GATE_HEAD_COMMIT_DOMAIN, key])
+}
+
+/// One backward step in the gated epoch hash chain: `K(e-1) = SHA-256("lns-gate/v1/prev" || K(e))`.
+#[must_use]
+pub fn prev_epoch_key(key: &[u8; 32]) -> [u8; 32] {
+    hash_parts(&[GATE_EPOCH_PREV_DOMAIN, key])
+}
+
+/// Derives `K(target_epoch)` from `K(head_epoch)` when `target_epoch <= head_epoch`.
+/// Returns `None` if `target_epoch > head_epoch` (older keys cannot open newer epochs).
+#[must_use]
+pub fn epoch_key_at(head_key: &[u8; 32], head_epoch: u32, target_epoch: u32) -> Option<[u8; 32]> {
+    if target_epoch > head_epoch {
+        return None;
+    }
+    let mut cur = *head_key;
+    for _ in 0..(head_epoch - target_epoch) {
+        cur = prev_epoch_key(&cur);
+    }
+    Some(cur)
+}
+
 // ---------------------------------------------------------------- handler
 
 fn check_content(content: &[u8], sealed: &[u8]) {
@@ -712,16 +1101,35 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
             price,
             supply,
             content,
+            gated,
+            terms,
         } => {
             check_content(&content, &[]);
             assert!(
                 (1..=MAX_SUPPLY).contains(&supply),
                 "supply must be 1 to {MAX_SUPPLY}"
             );
-            assert!(
-                (price == 0) == payee.is_none(),
-                "a priced collection needs a payee, and a free one none"
-            );
+            if gated {
+                assert!(price == 0, "gated collection prices are set per term");
+                assert!(
+                    (1..=MAX_TERMS).contains(&terms.len()),
+                    "gated collection must define 1 to {MAX_TERMS} terms"
+                );
+                for term in &terms {
+                    assert!(term.duration_ms > 0, "term duration must be positive");
+                }
+                let has_paid_term = terms.iter().any(|t| t.price > 0);
+                assert!(
+                    !has_paid_term || payee.is_some(),
+                    "a priced gated collection needs a payee"
+                );
+            } else {
+                assert!(terms.is_empty(), "only gated collections have terms");
+                assert!(
+                    (price == 0) == payee.is_none(),
+                    "a priced collection needs a payee, and a free one none"
+                );
+            }
             if let Some(Payee::Private { vpk, .. }) = &payee {
                 assert!(vpk.len() == VPK_LEN, "a viewing key is {VPK_LEN} bytes");
             }
@@ -734,6 +1142,10 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
                 supply,
                 minted: 0,
                 content,
+                gated,
+                terms,
+                head_commit: [0u8; 32],
+                head_epoch: 0,
             };
             Response::keep_state()
                 .send(effect_msg(
@@ -756,6 +1168,8 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
             payee,
             payee_opening,
             owner,
+            treasury,
+            fee_bps,
         } => {
             let mut resp = Response::keep_state();
             if price > 0 {
@@ -763,19 +1177,44 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
                 if let Payee::Private { vpk, .. } = payee_ref {
                     assert!(vpk.len() == VPK_LEN, "a viewing key is {VPK_LEN} bytes");
                 }
+                let treasury_acct = treasury.expect("a paid mint names the treasury");
+                let (fee, net) = compute_fee_split(price, fee_bps);
                 let to = payee_ref.account(payee_opening);
                 let payer_balance = Actor::native_balance(signer);
                 assert!(
                     input.grants.contains(&payer_balance),
                     "payer must authorize native balance transfer"
                 );
-                resp = resp.send(
-                    SyncMessage::new(
-                        payer_balance,
-                        &native_token::Message::Transfer { to, amount: price },
-                    )
-                    .with_lent_grant(input),
-                );
+                if net > 0 {
+                    resp = resp.send(
+                        SyncMessage::new(
+                            payer_balance,
+                            &native_token::Message::Transfer { to, amount: net },
+                        )
+                        .with_lent_grant(input),
+                    );
+                }
+                if fee > 0 {
+                    resp = resp.send(
+                        SyncMessage::new(
+                            payer_balance,
+                            &native_token::Message::Transfer {
+                                to: treasury_acct,
+                                amount: fee,
+                            },
+                        )
+                        .with_lent_grant(input),
+                    );
+                }
+                resp = resp.send(effect_msg(
+                    config_address(&program),
+                    program,
+                    config_seed(),
+                    &Effect::RequireFeeConfig {
+                        treasury: treasury_acct,
+                        fee_bps,
+                    },
+                ));
             }
             let token_id = serial_token_id(&collection_id, serial);
             let record = NftRecord {
@@ -790,6 +1229,8 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
                 expires: u64::MAX,
                 frozen: false,
                 deed_account: None,
+                holder_key: Vec::new(),
+                ask: None,
             };
             resp.send(effect_msg(
                 collection_address(&program, &collection_id),
@@ -828,6 +1269,8 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
                 expires: u64::MAX,
                 frozen: false,
                 deed_account: None,
+                holder_key: Vec::new(),
+                ask: None,
             };
             Response::keep_state().send(effect_msg(
                 token_address(&program, &token_id),
@@ -842,9 +1285,17 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
             sealed,
             now,
             linked_target,
+            holder_key,
         } => {
             if let Some(sealed) = &sealed {
                 check_content(&[], sealed);
+            }
+            if let Some(hk) = &holder_key {
+                assert_eq!(
+                    hk.len(),
+                    HOLDER_KEY_LEN,
+                    "holder key must be {HOLDER_KEY_LEN} bytes"
+                );
             }
             let signer_tag = match &linked_target {
                 Some(target) => linked_owner_tag(target, &signer),
@@ -861,6 +1312,7 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
                     new_owner,
                     sealed,
                     now,
+                    holder_key,
                 },
             ))
         }
@@ -899,14 +1351,301 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
                 deed_account,
             },
         )),
-        Instruction::Configure { admin, authorities } => Response::keep_state().send(effect_msg(
-            config_address(&program),
+        Instruction::Configure {
+            admin,
+            authorities,
+            treasury,
+            fee_bps,
+        } => {
+            assert!(
+                u128::from(fee_bps) <= BPS_DENOMINATOR,
+                "fee_bps exceeds {BPS_DENOMINATOR}"
+            );
+            Response::keep_state().send(effect_msg(
+                config_address(&program),
+                program,
+                config_seed(),
+                &Effect::Configure {
+                    caller: signer,
+                    admin,
+                    authorities,
+                    treasury,
+                    fee_bps,
+                },
+            ))
+        }
+        Instruction::MakeOffer {
+            target,
+            price,
+            owner,
+            holder_key,
+            refund,
+            expires_at,
+            nonce,
+        } => {
+            assert_eq!(
+                holder_key.len(),
+                HOLDER_KEY_LEN,
+                "holder key must be {HOLDER_KEY_LEN} bytes"
+            );
+            let offer_id = derive_offer_id(&target, &holder_key, &refund, nonce);
+            let offer_pda = offer_address(&program, &offer_id);
+            let recipient_owner = owner.unwrap_or_else(|| match &target {
+                OfferTarget::Collection { .. } => owner_tag(&offer_token_id(&offer_id), &signer),
+                OfferTarget::Token { token_id } => owner_tag(token_id, &signer),
+            });
+            let buyer = offer_buyer_tag(&offer_id, &signer);
+            let mut resp = Response::keep_state();
+            if price > 0 {
+                let payer_balance = Actor::native_balance(signer);
+                assert!(
+                    input.grants.contains(&payer_balance),
+                    "payer must authorize native balance transfer"
+                );
+                resp = resp.send(
+                    SyncMessage::new(
+                        payer_balance,
+                        &native_token::Message::Transfer {
+                            to: offer_pda,
+                            amount: price,
+                        },
+                    )
+                    .with_lent_grant(input),
+                );
+            }
+            match &target {
+                OfferTarget::Collection {
+                    collection_id,
+                    term_index,
+                } => {
+                    resp = resp.send(effect_msg(
+                        collection_address(&program, collection_id),
+                        program,
+                        collection_seed(collection_id),
+                        &Effect::ValidateCollectionOffer {
+                            collection_id: *collection_id,
+                            term_index: *term_index,
+                            price,
+                        },
+                    ));
+                }
+                OfferTarget::Token { token_id } => {
+                    resp = resp.send(effect_msg(
+                        token_address(&program, token_id),
+                        program,
+                        token_seed(token_id),
+                        &Effect::ValidateTokenOffer {
+                            token_id: *token_id,
+                        },
+                    ));
+                }
+            }
+            let record = OfferRecord {
+                version: VERSION,
+                offer_id,
+                target,
+                price,
+                owner: recipient_owner,
+                buyer,
+                holder_key,
+                refund,
+                expires_at,
+                nonce,
+            };
+            resp.send(effect_msg(
+                offer_pda,
+                program,
+                offer_seed(&offer_id),
+                &Effect::CreateOffer(record),
+            ))
+        }
+        Instruction::CancelOffer { offer_id, now } => Response::keep_state().send(effect_msg(
+            offer_address(&program, &offer_id),
             program,
-            config_seed(),
-            &Effect::Configure {
-                caller: signer,
-                admin,
-                authorities,
+            offer_seed(&offer_id),
+            &Effect::CancelOffer {
+                offer_id,
+                caller_buyer: offer_buyer_tag(&offer_id, &signer),
+                now,
+            },
+        )),
+        Instruction::MintHouseTicket {
+            collection_id,
+            holder_key,
+        } => {
+            assert_eq!(
+                holder_key.len(),
+                HOLDER_KEY_LEN,
+                "holder key must be {HOLDER_KEY_LEN} bytes"
+            );
+            let token_id = house_ticket_token_id(&collection_id);
+            let record = NftRecord {
+                version: VERSION,
+                token_id,
+                owner: owner_tag(&token_id, &signer),
+                collection: Some((collection_id, 0)),
+                content: Vec::new(),
+                sealed: Vec::new(),
+                linked: None,
+                shielded: false,
+                expires: u64::MAX,
+                frozen: false,
+                deed_account: None,
+                holder_key,
+                ask: None,
+            };
+            Response::keep_state()
+                .send(effect_msg(
+                    collection_address(&program, &collection_id),
+                    program,
+                    collection_seed(&collection_id),
+                    &Effect::RequireCreator {
+                        collection_id,
+                        creator: creator_tag(&collection_id, &signer),
+                        require_gated: true,
+                    },
+                ))
+                .send(effect_msg(
+                    token_address(&program, &token_id),
+                    program,
+                    token_seed(&token_id),
+                    &Effect::Mint(record),
+                ))
+        }
+        Instruction::AcceptOffer {
+            offer_id,
+            target,
+            sealed,
+            pay_to,
+            treasury,
+            fee_bps,
+            now,
+        } => {
+            assert!(
+                !sealed.is_empty(),
+                "accepting an offer requires a sealed key handover"
+            );
+            check_content(&[], &sealed);
+            assert!(
+                u128::from(fee_bps) <= BPS_DENOMINATOR,
+                "fee_bps exceeds {BPS_DENOMINATOR}"
+            );
+            let signer_tag = match &target {
+                OfferTarget::Collection { collection_id, .. } => {
+                    creator_tag(collection_id, &signer)
+                }
+                OfferTarget::Token { token_id } => owner_tag(token_id, &signer),
+            };
+            Response::keep_state().send(effect_msg(
+                offer_address(&program, &offer_id),
+                program,
+                offer_seed(&offer_id),
+                &Effect::AcceptOffer {
+                    offer_id,
+                    expected_target: target,
+                    signer: signer_tag,
+                    sealed,
+                    pay_to,
+                    treasury,
+                    fee_bps,
+                    now,
+                },
+            ))
+        }
+        Instruction::SetAsk { token_id, ask } => Response::keep_state().send(effect_msg(
+            token_address(&program, &token_id),
+            program,
+            token_seed(&token_id),
+            &Effect::SetAsk {
+                token_id,
+                signer: owner_tag(&token_id, &signer),
+                ask,
+            },
+        )),
+        Instruction::Renew {
+            token_id,
+            collection_id,
+            term_index,
+            price,
+            payee,
+            payee_opening,
+            treasury,
+            fee_bps,
+            now,
+        } => {
+            let mut resp = Response::keep_state();
+            if price > 0 {
+                let payee_ref = payee.as_ref().expect("a paid renewal names the payee");
+                if let Payee::Private { vpk, .. } = payee_ref {
+                    assert!(vpk.len() == VPK_LEN, "a viewing key is {VPK_LEN} bytes");
+                }
+                let treasury_acct = treasury.expect("a paid renewal names the treasury");
+                let (fee, net) = compute_fee_split(price, fee_bps);
+                let to = payee_ref.account(payee_opening);
+                let payer_balance = Actor::native_balance(signer);
+                assert!(
+                    input.grants.contains(&payer_balance),
+                    "payer must authorize native balance transfer"
+                );
+                if net > 0 {
+                    resp = resp.send(
+                        SyncMessage::new(
+                            payer_balance,
+                            &native_token::Message::Transfer { to, amount: net },
+                        )
+                        .with_lent_grant(input),
+                    );
+                }
+                if fee > 0 {
+                    resp = resp.send(
+                        SyncMessage::new(
+                            payer_balance,
+                            &native_token::Message::Transfer {
+                                to: treasury_acct,
+                                amount: fee,
+                            },
+                        )
+                        .with_lent_grant(input),
+                    );
+                }
+                resp = resp.send(effect_msg(
+                    config_address(&program),
+                    program,
+                    config_seed(),
+                    &Effect::RequireFeeConfig {
+                        treasury: treasury_acct,
+                        fee_bps,
+                    },
+                ));
+            }
+            resp.send(effect_msg(
+                collection_address(&program, &collection_id),
+                program,
+                collection_seed(&collection_id),
+                &Effect::RenewTicket {
+                    collection_id,
+                    token_id,
+                    signer: owner_tag(&token_id, &signer),
+                    term_index,
+                    price,
+                    payee: payee.as_ref().map(Payee::hash),
+                    now,
+                },
+            ))
+        }
+        Instruction::SetHeadCommit {
+            collection_id,
+            epoch,
+            commit,
+        } => Response::keep_state().send(effect_msg(
+            collection_address(&program, &collection_id),
+            program,
+            collection_seed(&collection_id),
+            &Effect::SetHeadCommit {
+                collection_id,
+                creator: creator_tag(&collection_id, &signer),
+                epoch,
+                commit,
             },
         )),
     }
@@ -983,6 +1722,10 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
             let mut record: CollectionRecord =
                 borsh::from_slice(pre_data).expect("a collection account holds a valid record");
             assert_eq!(record.collection_id, collection_id, "collection id mismatch");
+            assert!(
+                !record.gated,
+                "gated collection requires MakeOffer and AcceptOffer"
+            );
             assert!(record.minted < record.supply, "collection is sold out");
             assert!(
                 serial == record.minted + 1,
@@ -1014,6 +1757,7 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
             new_owner,
             sealed,
             now,
+            holder_key,
         } => {
             assert_eq!(
                 input.receiver.account_id,
@@ -1022,10 +1766,15 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
             );
             let mut record = load_record(pre_data);
             assert_eq!(record.token_id, token_id, "token id mismatch");
+            assert!(!is_house_ticket(&record), "house ticket cannot be transferred");
             assert!(!record.shielded, "token is shielded; unshield before transfer");
             assert!(!record.frozen, "token is frozen");
 
             if let Some(linked) = record.linked.clone() {
+                assert!(
+                    holder_key.is_none(),
+                    "holder_key is only valid on gated tickets"
+                );
                 assert_eq!(
                     linked_target,
                     Some(linked.target),
@@ -1040,6 +1789,7 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
                 let old_owner = record.owner;
                 record.owner = new_owner;
                 record.sealed = sealed.unwrap_or_default();
+                record.ask = None;
                 let hook = RegistryTransferHook {
                     id: linked.target,
                     token_id,
@@ -1057,21 +1807,39 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
                     "unlinked token must not pass linked_target"
                 );
                 assert_eq!(record.owner, signer, "signer does not own this token");
-                if record.expires != u64::MAX {
-                    let now = now.expect("expiring token transfer requires `now` timestamp");
-                    assert!(now < record.expires, "token has expired");
-                    record.owner = new_owner;
+                let is_gated = !record.holder_key.is_empty();
+                if is_gated {
+                    let hk = holder_key.expect("gated token transfer requires holder_key");
+                    assert_eq!(
+                        hk.len(),
+                        HOLDER_KEY_LEN,
+                        "holder key must be {HOLDER_KEY_LEN} bytes"
+                    );
+                    let sealed_key = sealed.expect("gated token transfer requires sealed key");
+                    assert!(
+                        !sealed_key.is_empty(),
+                        "gated token transfer requires non-empty sealed key"
+                    );
+                    record.holder_key = hk;
+                    record.sealed = sealed_key;
+                } else {
+                    assert!(
+                        holder_key.is_none(),
+                        "holder_key is only valid on gated tickets"
+                    );
                     if let Some(sealed) = sealed {
                         record.sealed = sealed;
                     }
+                }
+                record.owner = new_owner;
+                record.ask = None;
+                if record.expires != u64::MAX {
+                    let now = now.expect("expiring token transfer requires `now` timestamp");
+                    assert!(now < record.expires, "token has expired");
                     let resp = Response::set_state(to_bytes(&record))
                         .event(event(Transferred::SELECTOR_NAME, &Transferred { token_id }));
                     bounded_window(resp, now)
                 } else {
-                    record.owner = new_owner;
-                    if let Some(sealed) = sealed {
-                        record.sealed = sealed;
-                    }
                     Response::set_state(to_bytes(&record))
                         .event(event(Transferred::SELECTOR_NAME, &Transferred { token_id }))
                 }
@@ -1218,11 +1986,17 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
             caller,
             admin,
             authorities,
+            treasury,
+            fee_bps,
         } => {
             assert_eq!(
                 input.receiver.account_id,
                 config_address(&program),
                 "the config account does not match"
+            );
+            assert!(
+                u128::from(fee_bps) <= BPS_DENOMINATOR,
+                "fee_bps exceeds {BPS_DENOMINATOR}"
             );
             assert!(
                 authorities.len() <= MAX_AUTHORITIES,
@@ -1258,6 +2032,8 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
                 version: VERSION,
                 admin,
                 authorities,
+                treasury,
+                fee_bps,
             };
             Response::set_state(to_bytes(&config))
                 .event(event(Configured::SELECTOR_NAME, &Configured { admin }))
@@ -1315,6 +2091,456 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
             }
             Response::keep_state()
         }
+        Effect::RequireFeeConfig { treasury, fee_bps } => {
+            assert_eq!(
+                input.receiver.account_id,
+                config_address(&program),
+                "the config account does not match"
+            );
+            assert!(!pre_data.is_empty(), "nft config is not initialized");
+            let config: Config =
+                borsh::from_slice(pre_data).expect("config account holds a valid Config");
+            assert_eq!(
+                treasury, config.treasury,
+                "treasury does not match program config"
+            );
+            assert_eq!(
+                fee_bps, config.fee_bps,
+                "fee_bps does not match program config"
+            );
+            Response::keep_state()
+        }
+        Effect::RequireCreator {
+            collection_id,
+            creator,
+            require_gated,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                collection_address(&program, &collection_id),
+                "the collection account does not match its id"
+            );
+            assert!(!pre_data.is_empty(), "collection does not exist");
+            let record: CollectionRecord =
+                borsh::from_slice(pre_data).expect("a collection account holds a valid record");
+            assert_eq!(record.collection_id, collection_id, "collection id mismatch");
+            assert_eq!(
+                record.creator, creator,
+                "only collection creator can perform this action"
+            );
+            if require_gated {
+                assert!(record.gated, "collection is not gated");
+            }
+            Response::keep_state()
+        }
+        Effect::ValidateCollectionOffer {
+            collection_id,
+            term_index,
+            price,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                collection_address(&program, &collection_id),
+                "the collection account does not match its id"
+            );
+            assert!(!pre_data.is_empty(), "collection does not exist");
+            let record: CollectionRecord =
+                borsh::from_slice(pre_data).expect("a collection account holds a valid record");
+            assert_eq!(record.collection_id, collection_id, "collection id mismatch");
+            assert!(record.gated, "collection is not gated");
+            assert!(record.minted < record.supply, "collection is sold out");
+            let term = record
+                .terms
+                .get(usize::from(term_index))
+                .expect("invalid term index");
+            assert!(price >= term.price, "offer price is below term price");
+            Response::keep_state()
+        }
+        Effect::ValidateTokenOffer { token_id } => {
+            assert_eq!(
+                input.receiver.account_id,
+                token_address(&program, &token_id),
+                "the token account does not match its id"
+            );
+            let record = load_record(pre_data);
+            assert_eq!(record.token_id, token_id, "token id mismatch");
+            assert!(record.linked.is_none(), "linked tokens do not use ticket offers");
+            assert!(!record.holder_key.is_empty(), "token is not a gated ticket");
+            assert!(!is_house_ticket(&record), "house ticket cannot be sold");
+            assert!(!record.shielded, "token is shielded; unshield before sale");
+            assert!(!record.frozen, "token is frozen");
+            Response::keep_state()
+        }
+        Effect::CreateOffer(offer) => {
+            assert_eq!(
+                input.receiver.account_id,
+                offer_address(&program, &offer.offer_id),
+                "the offer account does not match its id"
+            );
+            assert!(pre_data.is_empty(), "offer already exists");
+            let offer_id = offer.offer_id;
+            Response::set_state(to_bytes(&offer))
+                .event(event(OfferCreated::SELECTOR_NAME, &OfferCreated { offer_id }))
+        }
+        Effect::CancelOffer {
+            offer_id,
+            caller_buyer,
+            now,
+        } => {
+            let offer_pda = offer_address(&program, &offer_id);
+            assert_eq!(
+                input.receiver.account_id, offer_pda,
+                "the offer account does not match its id"
+            );
+            assert!(!pre_data.is_empty(), "offer does not exist");
+            let offer: OfferRecord =
+                borsh::from_slice(pre_data).expect("an offer account holds a valid OfferRecord");
+            assert_eq!(offer.offer_id, offer_id, "offer id mismatch");
+
+            let mut resp = Response::set_state(ActorState::empty()).event(event(
+                OfferCancelled::SELECTOR_NAME,
+                &OfferCancelled { offer_id },
+            ));
+            if caller_buyer != offer.buyer {
+                let now = now.expect("non-buyer cancel requires `now` timestamp");
+                assert!(now >= offer.expires_at, "offer has not expired yet");
+                resp = bounded_window(resp, now);
+            }
+            if offer.price > 0 {
+                resp = resp.send(native_token::custody_transfer(
+                    offer_pda,
+                    offer_seed(&offer_id),
+                    offer.refund,
+                    offer.price,
+                ));
+            }
+            resp
+        }
+        Effect::AcceptOffer {
+            offer_id,
+            expected_target,
+            signer,
+            sealed,
+            pay_to,
+            treasury,
+            fee_bps,
+            now,
+        } => {
+            let offer_pda = offer_address(&program, &offer_id);
+            assert_eq!(
+                input.receiver.account_id, offer_pda,
+                "the offer account does not match its id"
+            );
+            assert!(!pre_data.is_empty(), "offer does not exist");
+            let offer: OfferRecord =
+                borsh::from_slice(pre_data).expect("an offer account holds a valid OfferRecord");
+            assert_eq!(offer.offer_id, offer_id, "offer id mismatch");
+            assert_eq!(offer.target, expected_target, "offer target mismatch");
+            assert!(now < offer.expires_at, "offer has expired");
+            assert!(
+                !sealed.is_empty(),
+                "accepting an offer requires a sealed key handover"
+            );
+            check_content(&[], &sealed);
+            assert_eq!(
+                offer.holder_key.len(),
+                HOLDER_KEY_LEN,
+                "holder key must be {HOLDER_KEY_LEN} bytes"
+            );
+
+            let mut resp = Response::set_state(ActorState::empty()).event(event(
+                OfferAccepted::SELECTOR_NAME,
+                &OfferAccepted { offer_id },
+            ));
+            resp = bounded_window(resp, now);
+
+            if offer.price > 0 {
+                let (fee, net) = compute_fee_split(offer.price, fee_bps);
+                let seed = offer_seed(&offer_id);
+                if net > 0 {
+                    resp = resp.send(native_token::custody_transfer(
+                        offer_pda, seed, pay_to, net,
+                    ));
+                }
+                if fee > 0 {
+                    resp = resp.send(native_token::custody_transfer(
+                        offer_pda, seed, treasury, fee,
+                    ));
+                }
+                resp = resp.send(effect_msg(
+                    config_address(&program),
+                    program,
+                    config_seed(),
+                    &Effect::RequireFeeConfig { treasury, fee_bps },
+                ));
+            }
+
+            match offer.target {
+                OfferTarget::Collection {
+                    collection_id,
+                    term_index,
+                } => resp.send(effect_msg(
+                    collection_address(&program, &collection_id),
+                    program,
+                    collection_seed(&collection_id),
+                    &Effect::AcceptFirstSale {
+                        collection_id,
+                        term_index,
+                        creator: signer,
+                        offer_id,
+                        price: offer.price,
+                        new_owner: offer.owner,
+                        holder_key: offer.holder_key,
+                        sealed,
+                        now,
+                    },
+                )),
+                OfferTarget::Token { token_id } => resp.send(effect_msg(
+                    token_address(&program, &token_id),
+                    program,
+                    token_seed(&token_id),
+                    &Effect::AcceptResale {
+                        token_id,
+                        seller: signer,
+                        new_owner: offer.owner,
+                        holder_key: offer.holder_key,
+                        sealed,
+                        now,
+                    },
+                )),
+            }
+        }
+        Effect::AcceptFirstSale {
+            collection_id,
+            term_index,
+            creator,
+            offer_id,
+            price,
+            new_owner,
+            holder_key,
+            sealed,
+            now,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                collection_address(&program, &collection_id),
+                "the collection account does not match its id"
+            );
+            assert!(!pre_data.is_empty(), "collection does not exist");
+            let mut record: CollectionRecord =
+                borsh::from_slice(pre_data).expect("a collection account holds a valid record");
+            assert_eq!(record.collection_id, collection_id, "collection id mismatch");
+            assert!(record.gated, "collection is not gated");
+            assert_eq!(
+                record.creator, creator,
+                "only collection creator can accept first-sale offers"
+            );
+            assert!(record.minted < record.supply, "collection is sold out");
+            let term = record
+                .terms
+                .get(usize::from(term_index))
+                .expect("invalid term index");
+            assert!(price >= term.price, "offer price is below term price");
+            let serial = record.minted + 1;
+            record.minted = serial;
+            let expires = now
+                .checked_add(term.duration_ms)
+                .expect("ticket expiry overflows u64");
+            let token_id = offer_token_id(&offer_id);
+            let ticket = NftRecord {
+                version: VERSION,
+                token_id,
+                owner: new_owner,
+                collection: Some((collection_id, serial)),
+                content: Vec::new(),
+                sealed,
+                linked: None,
+                shielded: false,
+                expires,
+                frozen: false,
+                deed_account: None,
+                holder_key,
+                ask: None,
+            };
+            Response::set_state(to_bytes(&record)).send(effect_msg(
+                token_address(&program, &token_id),
+                program,
+                token_seed(&token_id),
+                &Effect::Mint(ticket),
+            ))
+        }
+        Effect::AcceptResale {
+            token_id,
+            seller,
+            new_owner,
+            holder_key,
+            sealed,
+            now,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                token_address(&program, &token_id),
+                "the token account does not match its id"
+            );
+            let mut record = load_record(pre_data);
+            assert_eq!(record.token_id, token_id, "token id mismatch");
+            assert!(record.linked.is_none(), "linked tokens do not use ticket offers");
+            assert!(!record.holder_key.is_empty(), "token is not a gated ticket");
+            assert!(!is_house_ticket(&record), "house ticket cannot be sold");
+            assert_eq!(record.owner, seller, "signer does not own this token");
+            assert!(!record.shielded, "token is shielded; unshield before sale");
+            assert!(!record.frozen, "token is frozen");
+            assert!(now < record.expires, "ticket has expired; renew before sale");
+            assert!(
+                !sealed.is_empty(),
+                "accepting an offer requires a sealed key handover"
+            );
+            record.owner = new_owner;
+            record.holder_key = holder_key;
+            record.sealed = sealed;
+            record.ask = None;
+            Response::set_state(to_bytes(&record))
+                .event(event(Transferred::SELECTOR_NAME, &Transferred { token_id }))
+        }
+        Effect::SetAsk {
+            token_id,
+            signer,
+            ask,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                token_address(&program, &token_id),
+                "the token account does not match its id"
+            );
+            let mut record = load_record(pre_data);
+            assert_eq!(record.token_id, token_id, "token id mismatch");
+            assert!(!is_house_ticket(&record), "house ticket cannot be listed");
+            assert_eq!(record.owner, signer, "signer does not own this token");
+            assert!(!record.shielded, "token is shielded; unshield before listing");
+            assert!(!record.frozen, "token is frozen");
+            record.ask = ask;
+            Response::set_state(to_bytes(&record))
+                .event(event(AskUpdated::SELECTOR_NAME, &AskUpdated { token_id, ask }))
+        }
+        Effect::RenewTicket {
+            collection_id,
+            token_id,
+            signer,
+            term_index,
+            price,
+            payee,
+            now,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                collection_address(&program, &collection_id),
+                "the collection account does not match its id"
+            );
+            assert!(!pre_data.is_empty(), "collection does not exist");
+            let record: CollectionRecord =
+                borsh::from_slice(pre_data).expect("a collection account holds a valid record");
+            assert_eq!(record.collection_id, collection_id, "collection id mismatch");
+            assert!(record.gated, "collection is not gated");
+            let term = record
+                .terms
+                .get(usize::from(term_index))
+                .expect("invalid term index");
+            assert_eq!(price, term.price, "renewal price does not match term");
+            assert_eq!(
+                payee,
+                record.payee.as_ref().map(Payee::hash),
+                "renewal payee does not match collection"
+            );
+            Response::keep_state().send(effect_msg(
+                token_address(&program, &token_id),
+                program,
+                token_seed(&token_id),
+                &Effect::ExtendExpiry {
+                    token_id,
+                    collection_id,
+                    signer,
+                    duration_ms: term.duration_ms,
+                    now,
+                },
+            ))
+        }
+        Effect::ExtendExpiry {
+            token_id,
+            collection_id,
+            signer,
+            duration_ms,
+            now,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                token_address(&program, &token_id),
+                "the token account does not match its id"
+            );
+            let mut record = load_record(pre_data);
+            assert_eq!(record.token_id, token_id, "token id mismatch");
+            assert!(
+                record.linked.is_none(),
+                "linked token must be renewed through its linked authority"
+            );
+            assert!(!is_house_ticket(&record), "house ticket does not renew");
+            assert!(
+                record
+                    .collection
+                    .is_some_and(|(cid, _)| cid == collection_id),
+                "token does not belong to this collection"
+            );
+            assert_eq!(record.owner, signer, "signer does not own this token");
+            assert!(!record.frozen, "token is frozen");
+            let base = record.expires.max(now);
+            let new_expires = base
+                .checked_add(duration_ms)
+                .expect("ticket expiry overflows u64");
+            record.expires = new_expires;
+            let resp = Response::set_state(to_bytes(&record)).event(event(
+                ExpiryUpdated::SELECTOR_NAME,
+                &ExpiryUpdated {
+                    token_id,
+                    expires: new_expires,
+                },
+            ));
+            bounded_window(resp, now)
+        }
+        Effect::SetHeadCommit {
+            collection_id,
+            creator,
+            epoch,
+            commit,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                collection_address(&program, &collection_id),
+                "the collection account does not match its id"
+            );
+            assert!(!pre_data.is_empty(), "collection does not exist");
+            let mut record: CollectionRecord =
+                borsh::from_slice(pre_data).expect("a collection account holds a valid record");
+            assert_eq!(record.collection_id, collection_id, "collection id mismatch");
+            assert!(record.gated, "collection is not gated");
+            assert_eq!(
+                record.creator, creator,
+                "only collection creator can update head commit"
+            );
+            assert!(
+                epoch > record.head_epoch,
+                "head epoch must strictly advance"
+            );
+            assert_ne!(commit, [0u8; 32], "head commit cannot be zero");
+            record.head_epoch = epoch;
+            record.head_commit = commit;
+            Response::set_state(to_bytes(&record)).event(event(
+                HeadCommitUpdated::SELECTOR_NAME,
+                &HeadCommitUpdated {
+                    collection_id,
+                    epoch,
+                    commit,
+                },
+            ))
+        }
     }
 }
 
@@ -1358,6 +2584,8 @@ fn handle_authority_sync(input: &ReceiveInput, op: AuthorityOp) -> Response {
                 expires,
                 frozen: false,
                 deed_account: None,
+                holder_key: Vec::new(),
+                ask: None,
             };
             Response::set_state(to_bytes(&record))
                 .event(event(Minted::SELECTOR_NAME, &Minted { token_id }))
@@ -1511,16 +2739,27 @@ mod tests {
     const EVIL_PROGRAM: AccountId = AccountId::new([0x66; 32]);
     const READER_PROGRAM: AccountId = AccountId::new([0x55; 32]);
     const ADMIN: AccountId = AccountId::new([10; 32]);
+    const TREASURY: AccountId = AccountId::new([11; 32]);
     const ALICE: AccountId = AccountId::new([1; 32]);
     const BOB: AccountId = AccountId::new([2; 32]);
+    const CHARLIE: AccountId = AccountId::new([12; 32]);
     const PAYEE: AccountId = AccountId::new([3; 32]);
+    const PAY_TO: AccountId = AccountId::new([13; 32]);
+    const REFUND: AccountId = AccountId::new([14; 32]);
     const RECORD_PDA: AccountId = AccountId::new([0x41; 32]);
     /// The registry's settings PDA: the only actor that sends `AuthoritySync`.
     const AUTHORITY_PDA: AccountId = AccountId::new([0x40; 32]);
     const TOKEN_A: TokenId = [0xAA; 32];
     const TOKEN_B: TokenId = [0xBB; 32];
     const COLL: CollectionId = [0xCC; 32];
+    const GATED_COLL: CollectionId = [0xDD; 32];
     const SLOT_A: NameId = [0x11; 32];
+    const THIRTY_DAYS_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+    const ONE_YEAR_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+
+    fn test_holder_key(byte: u8) -> Vec<u8> {
+        vec![byte; HOLDER_KEY_LEN]
+    }
 
     fn lns_coll() -> CollectionId {
         lns_collection_id(&REGISTRY)
@@ -1572,6 +2811,12 @@ mod tests {
             );
         }
 
+        fn balance(&self, account: AccountId) -> u128 {
+            self.states
+                .get(&Actor::native_balance(account))
+                .map_or(0, |s| native_token::decode_balance(s).expect("valid balance"))
+        }
+
         fn register_private_deed(
             &mut self,
             token_id: &TokenId,
@@ -1604,13 +2849,19 @@ mod tests {
 
             while let Some(delivery) = stack.pop() {
                 let mut effective_grants = delivery.grants.clone();
-                if let (Some(from_actor), Some(&(pda_prog, pda_seed))) = (
-                    delivery.from,
-                    self.private_pdas.get(&delivery.to.account_id),
-                ) {
-                    if from_actor.program_account_id == pda_prog
-                        && delivery.pda_seeds.contains(&pda_seed)
+                if let Some(from_actor) = delivery.from {
+                    if let Some(&(pda_prog, pda_seed)) =
+                        self.private_pdas.get(&delivery.to.account_id)
                     {
+                        if from_actor.program_account_id == pda_prog
+                            && delivery.pda_seeds.contains(&pda_seed)
+                        {
+                            effective_grants.insert(delivery.to);
+                        }
+                    } else if delivery.pda_seeds.iter().any(|seed| {
+                        AccountId::for_public_pda(&from_actor.program_account_id, seed)
+                            == delivery.to.account_id
+                    }) {
                         effective_grants.insert(delivery.to);
                     }
                 }
@@ -1672,6 +2923,15 @@ mod tests {
                     {
                         self.paid.push((delivery.to.account_id, to, amount));
                     }
+                    for async_msg in transition.response.async_messages.into_iter().rev() {
+                        stack.push(Delivery {
+                            from: Some(delivery.to),
+                            to: async_msg.to,
+                            grants: BTreeSet::new(),
+                            pda_seeds: BTreeSet::new(),
+                            message: async_msg.message,
+                        });
+                    }
                 } else if delivery.to.program_account_id == REGISTRY {
                     let hook: RegistryTransferHook =
                         borsh::from_slice(&input.message).expect("decodes RegistryTransferHook");
@@ -1723,6 +2983,8 @@ mod tests {
                         program: REGISTRY,
                         collection_id: Some(lns_coll()),
                     }],
+                    treasury: TREASURY,
+                    fee_bps: DEFAULT_FEE_BPS,
                 },
             );
         }
@@ -1750,14 +3012,25 @@ mod tests {
             (!data.is_empty()).then(|| borsh::from_slice(data).expect("valid NftRecord"))
         }
 
+        fn offer(&self, offer_id: &OfferId) -> Option<OfferRecord> {
+            let data = self
+                .states
+                .get(&Actor::new(offer_address(&PROGRAM, offer_id), PROGRAM))?;
+            (!data.is_empty()).then(|| borsh::from_slice(data).expect("valid OfferRecord"))
+        }
+
         fn deed(&self, deed_account: AccountId) -> Option<PrivateDeed> {
             let data = self.states.get(&Actor::new(deed_account, PROGRAM))?;
             (!data.is_empty()).then(|| borsh::from_slice(data).expect("valid PrivateDeed"))
         }
 
-        fn collection(&self) -> CollectionRecord {
-            let data = &self.states[&Actor::new(collection_address(&PROGRAM, &COLL), PROGRAM)];
+        fn collection_by_id(&self, cid: &CollectionId) -> CollectionRecord {
+            let data = &self.states[&Actor::new(collection_address(&PROGRAM, cid), PROGRAM)];
             borsh::from_slice(data).expect("valid CollectionRecord")
+        }
+
+        fn collection(&self) -> CollectionRecord {
+            self.collection_by_id(&COLL)
         }
 
         fn mint(&mut self, token_id: TokenId, minter: AccountId, content: &[u8]) {
@@ -1785,6 +3058,26 @@ mod tests {
                     price,
                     supply,
                     content: b"{\"name\":\"c\"}".to_vec(),
+                    gated: false,
+                    terms: vec![],
+                },
+            );
+        }
+
+        fn create_gated(&mut self, supply: u32, terms: Vec<Term>) {
+            let has_paid = terms.iter().any(|t| t.price > 0);
+            self.run_instruction(
+                ALICE,
+                true,
+                [],
+                Instruction::CreateCollection {
+                    collection_id: GATED_COLL,
+                    payee: has_paid.then_some(Payee::Public(PAYEE)),
+                    price: 0,
+                    supply,
+                    content: b"{\"name\":\"Members Club\"}".to_vec(),
+                    gated: true,
+                    terms,
                 },
             );
         }
@@ -1806,6 +3099,8 @@ mod tests {
                     payee: (price > 0).then_some(Payee::Public(PAYEE)),
                     payee_opening: None,
                     owner: None,
+                    treasury: (price > 0).then_some(TREASURY),
+                    fee_bps: DEFAULT_FEE_BPS,
                 },
             );
         }
@@ -1831,6 +3126,8 @@ mod tests {
                 expires: u64::MAX,
                 frozen: false,
                 deed_account: None,
+                holder_key: vec![],
+                ask: None,
             })
         );
     }
@@ -1893,6 +3190,7 @@ mod tests {
                 sealed: Some(b"for bob".to_vec()),
                 now: None,
                 linked_target: None,
+                holder_key: None,
             },
         );
         let record = chain.record(&TOKEN_A).expect("exists");
@@ -1917,6 +3215,7 @@ mod tests {
                 sealed: None,
                 now: None,
                 linked_target: None,
+                holder_key: None,
             },
         );
     }
@@ -1966,15 +3265,26 @@ mod tests {
     }
 
     #[test]
-    fn a_paid_collection_sells_in_order_and_pays_the_payee() {
+    fn a_paid_collection_sells_in_order_and_splits_the_treasury_fee() {
         let mut chain = Chain::default();
-        chain.fund(BOB, 1_000);
-        chain.fund(ALICE, 1_000);
-        chain.create(500, 2);
-        chain.buy(BOB, 1, 500);
-        chain.buy(ALICE, 2, 500);
+        chain.configure_lns();
+        chain.fund(BOB, 2_000);
+        chain.fund(ALICE, 2_000);
+        chain.create(1_000, 2);
+        chain.buy(BOB, 1, 1_000);
+        chain.buy(ALICE, 2, 1_000);
         assert_eq!(chain.collection().minted, 2);
-        assert_eq!(chain.paid, vec![(BOB, PAYEE, 500), (ALICE, PAYEE, 500)]);
+        assert_eq!(
+            chain.paid,
+            vec![
+                (BOB, PAYEE, 975),
+                (BOB, TREASURY, 25),
+                (ALICE, PAYEE, 975),
+                (ALICE, TREASURY, 25),
+            ]
+        );
+        assert_eq!(chain.balance(PAYEE), 1_950);
+        assert_eq!(chain.balance(TREASURY), 50);
         let first = chain.record(&serial_token_id(&COLL, 1)).expect("minted");
         assert_eq!(first.owner, owner_tag(&first.token_id, &BOB));
         assert_eq!(first.collection, Some((COLL, 1)));
@@ -1994,6 +3304,7 @@ mod tests {
     #[should_panic(expected = "payer must authorize native balance transfer")]
     fn paid_mint_requires_native_balance_grant() {
         let mut chain = Chain::default();
+        chain.configure_lns();
         chain.fund(BOB, 1_000);
         chain.create(500, 1);
         chain.run_instruction(
@@ -2007,6 +3318,8 @@ mod tests {
                 payee: Some(Payee::Public(PAYEE)),
                 payee_opening: None,
                 owner: None,
+                treasury: Some(TREASURY),
+                fee_bps: DEFAULT_FEE_BPS,
             },
         );
     }
@@ -2032,6 +3345,7 @@ mod tests {
     #[should_panic(expected = "price or payee does not match")]
     fn underpaying_is_refused() {
         let mut chain = Chain::default();
+        chain.configure_lns();
         chain.fund(BOB, 1_000);
         chain.create(500, 5);
         chain.buy(BOB, 1, 1);
@@ -2055,6 +3369,7 @@ mod tests {
     #[test]
     fn a_private_payee_is_paid_at_the_account_its_keys_and_opening_give() {
         let mut chain = Chain::default();
+        chain.configure_lns();
         chain.fund(BOB, 1_000);
         let payee = private_payee();
         chain.run_instruction(
@@ -2064,9 +3379,11 @@ mod tests {
             Instruction::CreateCollection {
                 collection_id: COLL,
                 payee: Some(payee.clone()),
-                price: 500,
+                price: 1_000,
                 supply: 3,
                 content: vec![],
+                gated: false,
+                terms: vec![],
             },
         );
         let opening = [4; 32];
@@ -2078,13 +3395,15 @@ mod tests {
             Instruction::MintFromCollection {
                 collection_id: COLL,
                 serial: 1,
-                price: 500,
+                price: 1_000,
                 payee: Some(payee.clone()),
                 payee_opening: Some(opening),
                 owner: None,
+                treasury: Some(TREASURY),
+                fee_bps: DEFAULT_FEE_BPS,
             },
         );
-        assert_eq!(chain.paid, vec![(BOB, expected, 500)]);
+        assert_eq!(chain.paid, vec![(BOB, expected, 975), (BOB, TREASURY, 25)]);
         assert_ne!(expected, payee.account(Some([5; 32])));
         assert_ne!(expected, payee.account(None));
     }
@@ -2093,6 +3412,7 @@ mod tests {
     #[should_panic(expected = "price or payee does not match")]
     fn a_private_payee_cannot_be_swapped_for_other_keys() {
         let mut chain = Chain::default();
+        chain.configure_lns();
         chain.fund(BOB, 1_000);
         chain.run_instruction(
             ALICE,
@@ -2104,6 +3424,8 @@ mod tests {
                 price: 500,
                 supply: 3,
                 content: vec![],
+                gated: false,
+                terms: vec![],
             },
         );
         let other = Payee::Private {
@@ -2121,6 +3443,8 @@ mod tests {
                 payee: Some(other),
                 payee_opening: Some([4; 32]),
                 owner: None,
+                treasury: Some(TREASURY),
+                fee_bps: DEFAULT_FEE_BPS,
             },
         );
     }
@@ -2147,6 +3471,8 @@ mod tests {
                 price: 5,
                 supply: 1,
                 content: vec![],
+                gated: false,
+                terms: vec![],
             },
         );
     }
@@ -2200,6 +3526,8 @@ mod tests {
         let cfg: Config = borsh::from_slice(cfg_bytes).unwrap();
         assert_eq!(cfg.version, VERSION);
         assert_eq!(cfg.admin, ADMIN);
+        assert_eq!(cfg.treasury, TREASURY);
+        assert_eq!(cfg.fee_bps, DEFAULT_FEE_BPS);
         assert_eq!(cfg.authorities.len(), 1);
         assert_eq!(cfg.authorities[0].program, REGISTRY);
 
@@ -2211,6 +3539,8 @@ mod tests {
             Instruction::Configure {
                 admin: BOB,
                 authorities: cfg.authorities,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
             },
         );
         let cfg_bytes = &chain.states[&Actor::new(config_address(&PROGRAM), PROGRAM)];
@@ -2230,6 +3560,8 @@ mod tests {
             Instruction::Configure {
                 admin: ALICE,
                 authorities: vec![],
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
             },
         );
     }
@@ -2254,6 +3586,8 @@ mod tests {
                         collection_id: None,
                     },
                 ],
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
             },
         );
     }
@@ -2273,6 +3607,8 @@ mod tests {
                 price: 0,
                 supply: 10,
                 content: vec![],
+                gated: false,
+                terms: vec![],
             },
         );
     }
@@ -2359,6 +3695,8 @@ mod tests {
                     program: REGISTRY,
                     collection_id: Some(COLL),
                 }],
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
             },
         );
         chain.mint_linked(TOKEN_A, ALICE, top_level_link(), u64::MAX);
@@ -2431,6 +3769,7 @@ mod tests {
                 sealed: None,
                 now: Some(now),
                 linked_target: Some(SLOT_A),
+                holder_key: None,
             },
         );
 
@@ -2473,6 +3812,7 @@ mod tests {
                 sealed: None,
                 now: Some(1_000_000),
                 linked_target: Some(SLOT_A),
+                holder_key: None,
             },
         );
     }
@@ -2493,6 +3833,7 @@ mod tests {
                 sealed: None,
                 now: None,
                 linked_target: Some(SLOT_A),
+                holder_key: None,
             },
         );
     }
@@ -2513,6 +3854,7 @@ mod tests {
                 sealed: None,
                 now: Some(1_000),
                 linked_target: None,
+                holder_key: None,
             },
         );
     }
@@ -2533,6 +3875,7 @@ mod tests {
                 sealed: None,
                 now: Some(1_000),
                 linked_target: Some(SLOT_A),
+                holder_key: None,
             },
         );
     }
@@ -2570,6 +3913,7 @@ mod tests {
                 sealed: None,
                 now: Some(2_000),
                 linked_target: Some(SLOT_A),
+                holder_key: None,
             },
         );
         assert_eq!(chain.record(&TOKEN_A).unwrap().owner, linked_owner_tag(&SLOT_A, &BOB));
@@ -2599,6 +3943,7 @@ mod tests {
                 sealed: None,
                 now: Some(2_000),
                 linked_target: Some(SLOT_A),
+                holder_key: None,
             },
         );
     }
@@ -2635,6 +3980,7 @@ mod tests {
                 sealed: None,
                 now: Some(2_000),
                 linked_target: Some(SLOT_A),
+                holder_key: None,
             },
         );
         assert_eq!(chain.record(&TOKEN_A).unwrap().owner, linked_owner_tag(&SLOT_A, &BOB));
@@ -2754,6 +4100,7 @@ mod tests {
                 sealed: None,
                 now: None,
                 linked_target: None,
+                holder_key: None,
             },
         );
     }
@@ -2981,6 +4328,8 @@ mod tests {
             expires,
             frozen: false,
             deed_account: None,
+            holder_key: vec![],
+            ask: None,
         };
         let expected_rec: Vec<u8> = [
             &[0x03][..],                        // version = 3
@@ -2998,6 +4347,8 @@ mod tests {
             &[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01], // expires LE
             &[0x00],                            // frozen = false
             &[0x00],                            // deed_account = None
+            &[0x00, 0x00, 0x00, 0x00],          // holder_key len = 0
+            &[0x00],                            // ask = None
         ]
         .concat();
         assert_eq!(to_bytes(&rec), expected_rec);
@@ -3170,6 +4521,7 @@ mod tests {
             sealed: None,
             now: Some(1_000),
             linked_target: Some([0x11; 32]),
+            holder_key: None,
         });
         let expected: Vec<u8> = [
             &[0x00, 0x03][..],                                 // Message::Instruction + Instruction::Transfer
@@ -3180,9 +4532,1118 @@ mod tests {
             &[0xE8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 1000 LE
             &[0x01],                                           // linked_target = Some
             &[0x11; 32],                                       // slot_id
+            &[0x00],                                           // holder_key = None
         ]
         .concat();
         assert_eq!(to_bytes(&msg), expected);
         assert_eq!(borsh::from_slice::<Message>(&expected).unwrap(), msg);
+    }
+
+    // ---- LNS Gate v1 (ticket NFTs, box office, escrow offers, resale, renew) ----
+
+    fn standard_terms() -> Vec<Term> {
+        vec![
+            Term {
+                duration_ms: THIRTY_DAYS_MS,
+                price: 10_000,
+            },
+            Term {
+                duration_ms: ONE_YEAR_MS,
+                price: 100_000,
+            },
+        ]
+    }
+
+    fn setup_gated_chain() -> Chain {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.create_gated(100, standard_terms());
+        chain
+    }
+
+    #[test]
+    fn fee_split_is_exact_across_amounts_and_boundaries() {
+        assert_eq!(compute_fee_split(0, 250), (0, 0));
+        assert_eq!(compute_fee_split(10_000, 250), (250, 9_750));
+        assert_eq!(compute_fee_split(100_000, 250), (2_500, 97_500));
+        assert_eq!(compute_fee_split(1_000, 250), (25, 975));
+        assert_eq!(compute_fee_split(999, 250), (24, 975));
+        assert_eq!(compute_fee_split(39, 250), (0, 39));
+        // No overflow even at u128::MAX.
+        let (fee, net) = compute_fee_split(u128::MAX, 250);
+        assert_eq!(fee.checked_add(net), Some(u128::MAX));
+    }
+
+    #[test]
+    #[should_panic(expected = "gated collection requires MakeOffer and AcceptOffer")]
+    fn gated_collection_refuses_direct_mint_from_collection() {
+        let mut chain = setup_gated_chain();
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::MintFromCollection {
+                collection_id: GATED_COLL,
+                serial: 1,
+                price: 0,
+                payee: None,
+                payee_opening: None,
+                owner: None,
+                treasury: None,
+                fee_bps: DEFAULT_FEE_BPS,
+            },
+        );
+    }
+
+    #[test]
+    fn mint_house_ticket_succeeds_once_for_creator() {
+        let mut chain = setup_gated_chain();
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::MintHouseTicket {
+                collection_id: GATED_COLL,
+                holder_key: test_holder_key(0x55),
+            },
+        );
+        let tid = house_ticket_token_id(&GATED_COLL);
+        let rec = chain.record(&tid).expect("house ticket exists");
+        assert!(is_house_ticket(&rec));
+        assert_eq!(rec.collection, Some((GATED_COLL, 0)));
+        assert_eq!(rec.owner, owner_tag(&tid, &ALICE));
+        assert_eq!(rec.holder_key, test_holder_key(0x55));
+        assert_eq!(rec.expires, u64::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "token id already minted")]
+    fn mint_house_ticket_cannot_be_minted_twice() {
+        let mut chain = setup_gated_chain();
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::MintHouseTicket {
+                collection_id: GATED_COLL,
+                holder_key: test_holder_key(0x55),
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::MintHouseTicket {
+                collection_id: GATED_COLL,
+                holder_key: test_holder_key(0x56),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "only collection creator can perform this action")]
+    fn mint_house_ticket_refused_for_non_creator() {
+        let mut chain = setup_gated_chain();
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::MintHouseTicket {
+                collection_id: GATED_COLL,
+                holder_key: test_holder_key(0x55),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "house ticket cannot be transferred")]
+    fn house_ticket_cannot_be_transferred() {
+        let mut chain = setup_gated_chain();
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::MintHouseTicket {
+                collection_id: GATED_COLL,
+                holder_key: test_holder_key(0x55),
+            },
+        );
+        let tid = house_ticket_token_id(&GATED_COLL);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: tid,
+                new_owner: owner_tag(&tid, &BOB),
+                sealed: Some(b"wrapped".to_vec()),
+                now: Some(1_000),
+                linked_target: None,
+                holder_key: Some(test_holder_key(0x66)),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "house ticket cannot be listed")]
+    fn house_ticket_cannot_set_ask() {
+        let mut chain = setup_gated_chain();
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::MintHouseTicket {
+                collection_id: GATED_COLL,
+                holder_key: test_holder_key(0x55),
+            },
+        );
+        let tid = house_ticket_token_id(&GATED_COLL);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::SetAsk {
+                token_id: tid,
+                ask: Some(5_000),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "house ticket cannot be sold")]
+    fn house_ticket_cannot_receive_resale_offer() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::MintHouseTicket {
+                collection_id: GATED_COLL,
+                holder_key: test_holder_key(0x55),
+            },
+        );
+        let tid = house_ticket_token_id(&GATED_COLL);
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target: OfferTarget::Token { token_id: tid },
+                price: 10_000,
+                owner: None,
+                holder_key: test_holder_key(0x77),
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 1,
+            },
+        );
+    }
+
+    #[test]
+    fn first_sale_box_office_flow_escrows_mints_hands_over_key_and_splits_exact_fee() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 50_000);
+
+        let target = OfferTarget::Collection {
+            collection_id: GATED_COLL,
+            term_index: 0,
+        };
+        let bob_hk = test_holder_key(0x21);
+        let offer_id = derive_offer_id(&target, &bob_hk, &REFUND, 42);
+        let offer_pda = offer_address(&PROGRAM, &offer_id);
+
+        // 1. Buyer makes offer and escrows 10,000 into the offer PDA.
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price: 10_000,
+                owner: None,
+                holder_key: bob_hk.clone(),
+                refund: REFUND,
+                expires_at: 4_600_000,
+                nonce: 42,
+            },
+        );
+        assert_eq!(chain.balance(BOB), 40_000);
+        assert_eq!(chain.balance(offer_pda), 10_000);
+        assert!(chain.offer(&offer_id).is_some());
+
+        // 2. Box office (creator ALICE) accepts with wrapped key in `sealed`.
+        let now = 1_000_000;
+        let wrapped = b"ml-kem-wrap-epoch-1-for-bob".to_vec();
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: wrapped.clone(),
+                pay_to: PAY_TO,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now,
+            },
+        );
+
+        // Offer consumed, escrow emptied, exact 97.5% / 2.5% split paid.
+        assert_eq!(chain.offer(&offer_id), None);
+        assert_eq!(chain.balance(offer_pda), 0);
+        assert_eq!(chain.balance(PAY_TO), 9_750);
+        assert_eq!(chain.balance(TREASURY), 250);
+        assert_eq!(chain.last_validity.timestamps.start(), Some(now));
+        assert_eq!(
+            chain.last_validity.timestamps.end(),
+            Some(now + TIME_WINDOW_MS)
+        );
+
+        // Ticket minted with serial 1, holder_key, sealed, and expires = now + 30d.
+        let tid = offer_token_id(&offer_id);
+        let rec = chain.record(&tid).expect("ticket minted");
+        assert_eq!(rec.collection, Some((GATED_COLL, 1)));
+        assert_eq!(rec.owner, owner_tag(&tid, &BOB));
+        assert_eq!(rec.holder_key, bob_hk);
+        assert_eq!(rec.sealed, wrapped);
+        assert_eq!(rec.expires, now + THIRTY_DAYS_MS);
+        assert_eq!(rec.ask, None);
+        assert_eq!(chain.collection_by_id(&GATED_COLL).minted, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "accepting an offer requires a sealed key handover")]
+    fn no_settlement_without_key_handover_on_first_sale() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        let target = OfferTarget::Collection {
+            collection_id: GATED_COLL,
+            term_index: 0,
+        };
+        let bob_hk = test_holder_key(0x21);
+        let offer_id = derive_offer_id(&target, &bob_hk, &REFUND, 1);
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price: 10_000,
+                owner: None,
+                holder_key: bob_hk,
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 1,
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: vec![], // refused!
+                pay_to: PAY_TO,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now: 1_000_000,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "offer does not exist")]
+    fn offer_cannot_be_replayed_after_accept() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        let target = OfferTarget::Collection {
+            collection_id: GATED_COLL,
+            term_index: 0,
+        };
+        let bob_hk = test_holder_key(0x21);
+        let offer_id = derive_offer_id(&target, &bob_hk, &REFUND, 1);
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price: 10_000,
+                owner: None,
+                holder_key: bob_hk,
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 1,
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target: target.clone(),
+                sealed: b"wrap".to_vec(),
+                pay_to: PAY_TO,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now: 1_000_000,
+            },
+        );
+        // Second accept must fail.
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: b"wrap".to_vec(),
+                pay_to: PAY_TO,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now: 1_000_001,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "only collection creator can accept first-sale offers")]
+    fn non_creator_cannot_accept_first_sale_offer() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        let target = OfferTarget::Collection {
+            collection_id: GATED_COLL,
+            term_index: 0,
+        };
+        let bob_hk = test_holder_key(0x21);
+        let offer_id = derive_offer_id(&target, &bob_hk, &REFUND, 1);
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price: 10_000,
+                owner: None,
+                holder_key: bob_hk,
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 1,
+            },
+        );
+        chain.run_instruction(
+            CHARLIE,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: b"wrap".to_vec(),
+                pay_to: PAY_TO,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now: 1_000_000,
+            },
+        );
+    }
+
+    #[test]
+    fn cancel_offer_by_buyer_anytime_and_by_anyone_after_expiry() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 30_000);
+        let target = OfferTarget::Collection {
+            collection_id: GATED_COLL,
+            term_index: 0,
+        };
+
+        // Offer 1: buyer cancels before expiry -> full refund to REFUND, zero fee.
+        let hk1 = test_holder_key(0x31);
+        let id1 = derive_offer_id(&target, &hk1, &REFUND, 1);
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price: 10_000,
+                owner: None,
+                holder_key: hk1,
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 1,
+            },
+        );
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::CancelOffer {
+                offer_id: id1,
+                now: None,
+            },
+        );
+        assert_eq!(chain.offer(&id1), None);
+        assert_eq!(chain.balance(REFUND), 10_000);
+        assert_eq!(chain.balance(TREASURY), 0);
+
+        // Offer 2: stranger triggers refund at/after expires_at -> full refund to REFUND.
+        let hk2 = test_holder_key(0x32);
+        let id2 = derive_offer_id(&target, &hk2, &REFUND, 2);
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target,
+                price: 10_000,
+                owner: None,
+                holder_key: hk2,
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 2,
+            },
+        );
+        chain.run_instruction(
+            CHARLIE,
+            true,
+            [],
+            Instruction::CancelOffer {
+                offer_id: id2,
+                now: Some(5_000_000),
+            },
+        );
+        assert_eq!(chain.offer(&id2), None);
+        assert_eq!(chain.balance(REFUND), 20_000);
+        assert_eq!(chain.balance(offer_address(&PROGRAM, &id2)), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "offer has not expired yet")]
+    fn stranger_cannot_cancel_unexpired_offer() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        let target = OfferTarget::Collection {
+            collection_id: GATED_COLL,
+            term_index: 0,
+        };
+        let hk = test_holder_key(0x31);
+        let offer_id = derive_offer_id(&target, &hk, &REFUND, 1);
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target,
+                price: 10_000,
+                owner: None,
+                holder_key: hk,
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 1,
+            },
+        );
+        chain.run_instruction(
+            CHARLIE,
+            true,
+            [],
+            Instruction::CancelOffer {
+                offer_id,
+                now: Some(4_999_999),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "offer has expired")]
+    fn expired_offer_cannot_be_accepted() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        let target = OfferTarget::Collection {
+            collection_id: GATED_COLL,
+            term_index: 0,
+        };
+        let hk = test_holder_key(0x31);
+        let offer_id = derive_offer_id(&target, &hk, &REFUND, 1);
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price: 10_000,
+                owner: None,
+                holder_key: hk,
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 1,
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: b"wrap".to_vec(),
+                pay_to: PAY_TO,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now: 5_000_000,
+            },
+        );
+    }
+
+    fn buy_first_sale_ticket(
+        chain: &mut Chain,
+        buyer: AccountId,
+        hk_byte: u8,
+        term_index: u8,
+        price: u128,
+        nonce: u64,
+        now: u64,
+        sealed: &[u8],
+    ) -> TokenId {
+        let target = OfferTarget::Collection {
+            collection_id: GATED_COLL,
+            term_index,
+        };
+        let hk = test_holder_key(hk_byte);
+        let offer_id = derive_offer_id(&target, &hk, &REFUND, nonce);
+        chain.run_instruction(
+            buyer,
+            true,
+            [Actor::native_balance(buyer)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price,
+                owner: None,
+                holder_key: hk,
+                refund: REFUND,
+                expires_at: now + 3_600_000,
+                nonce,
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: sealed.to_vec(),
+                pay_to: PAY_TO,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now,
+            },
+        );
+        offer_token_id(&offer_id)
+    }
+
+    #[test]
+    fn resale_via_set_ask_and_offer_accept_transfers_ticket_key_and_splits_fee() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        chain.fund(CHARLIE, 30_000);
+
+        let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, 1_000_000, b"wrap-e1");
+        let orig_expires = chain.record(&tid).unwrap().expires;
+
+        // Bob lists the ticket at ask = 20,000.
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::SetAsk {
+                token_id: tid,
+                ask: Some(20_000),
+            },
+        );
+        assert_eq!(chain.record(&tid).unwrap().ask, Some(20_000));
+
+        // Charlie makes an offer at 20,000 with a fresh holder_key.
+        let target = OfferTarget::Token { token_id: tid };
+        let charlie_hk = test_holder_key(0x71);
+        let resale_offer_id = derive_offer_id(&target, &charlie_hk, &REFUND, 9);
+        chain.run_instruction(
+            CHARLIE,
+            true,
+            [Actor::native_balance(CHARLIE)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price: 20_000,
+                owner: None,
+                holder_key: charlie_hk.clone(),
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 9,
+            },
+        );
+
+        // Bob accepts and hands over the wrapped content key in the same transaction.
+        let bob_payout = AccountId::new([0x99; 32]);
+        let resale_wrap = b"wrap-e1-for-charlie".to_vec();
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id: resale_offer_id,
+                target,
+                sealed: resale_wrap.clone(),
+                pay_to: bob_payout,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now: 2_000_000,
+            },
+        );
+
+        let rec = chain.record(&tid).unwrap();
+        assert_eq!(rec.owner, owner_tag(&tid, &CHARLIE));
+        assert_eq!(rec.holder_key, charlie_hk);
+        assert_eq!(rec.sealed, resale_wrap);
+        assert_eq!(rec.ask, None, "ask cleared on resale");
+        assert_eq!(rec.expires, orig_expires, "expiry preserved across resale");
+        assert_eq!(chain.offer(&resale_offer_id), None);
+        // 20,000 * 2.5% = 500 fee, 19,500 net to Bob.
+        assert_eq!(chain.balance(bob_payout), 19_500);
+        assert_eq!(chain.balance(TREASURY), 250 + 500);
+    }
+
+    #[test]
+    #[should_panic(expected = "accepting an offer requires a sealed key handover")]
+    fn no_settlement_without_key_handover_on_resale() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        chain.fund(CHARLIE, 20_000);
+        let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, 1_000_000, b"wrap-e1");
+
+        let target = OfferTarget::Token { token_id: tid };
+        let charlie_hk = test_holder_key(0x71);
+        let offer_id = derive_offer_id(&target, &charlie_hk, &REFUND, 2);
+        chain.run_instruction(
+            CHARLIE,
+            true,
+            [Actor::native_balance(CHARLIE)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price: 12_000,
+                owner: None,
+                holder_key: charlie_hk,
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 2,
+            },
+        );
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: vec![], // refused!
+                pay_to: PAY_TO,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now: 2_000_000,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "ticket has expired; renew before sale")]
+    fn expired_ticket_cannot_be_resold() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        chain.fund(CHARLIE, 20_000);
+        let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, 1_000_000, b"wrap-e1");
+        let expired_at = chain.record(&tid).unwrap().expires;
+
+        let target = OfferTarget::Token { token_id: tid };
+        let charlie_hk = test_holder_key(0x71);
+        let offer_id = derive_offer_id(&target, &charlie_hk, &REFUND, 2);
+        chain.run_instruction(
+            CHARLIE,
+            true,
+            [Actor::native_balance(CHARLIE)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price: 12_000,
+                owner: None,
+                holder_key: charlie_hk,
+                refund: REFUND,
+                expires_at: expired_at + 10_000,
+                nonce: 2,
+            },
+        );
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: b"wrap".to_vec(),
+                pay_to: PAY_TO,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now: expired_at, // now >= expires -> refused!
+            },
+        );
+    }
+
+    #[test]
+    fn gated_gift_transfer_requires_holder_key_and_sealed_and_clears_ask() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, 1_000_000, b"wrap-e1");
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::SetAsk {
+                token_id: tid,
+                ask: Some(15_000),
+            },
+        );
+
+        let charlie_hk = test_holder_key(0x72);
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: tid,
+                new_owner: owner_tag(&tid, &CHARLIE),
+                sealed: Some(b"gift-wrap".to_vec()),
+                now: Some(2_000_000),
+                linked_target: None,
+                holder_key: Some(charlie_hk.clone()),
+            },
+        );
+        let rec = chain.record(&tid).unwrap();
+        assert_eq!(rec.owner, owner_tag(&tid, &CHARLIE));
+        assert_eq!(rec.holder_key, charlie_hk);
+        assert_eq!(rec.sealed, b"gift-wrap");
+        assert_eq!(rec.ask, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "gated token transfer requires non-empty sealed key")]
+    fn gated_gift_transfer_refuses_empty_sealed() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, 1_000_000, b"wrap-e1");
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: tid,
+                new_owner: owner_tag(&tid, &CHARLIE),
+                sealed: Some(vec![]),
+                now: Some(2_000_000),
+                linked_target: None,
+                holder_key: Some(test_holder_key(0x72)),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "gated token transfer requires holder_key")]
+    fn gated_gift_transfer_refuses_missing_holder_key() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, 1_000_000, b"wrap-e1");
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::Transfer {
+                token_id: tid,
+                new_owner: owner_tag(&tid, &CHARLIE),
+                sealed: Some(b"wrap".to_vec()),
+                now: Some(2_000_000),
+                linked_target: None,
+                holder_key: None,
+            },
+        );
+    }
+
+    #[test]
+    fn renew_extends_active_ticket_and_reopens_lapsed_ticket_with_exact_fee() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 200_000);
+        let t0 = 1_000_000;
+        let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, t0, b"wrap-e1");
+        let exp1 = t0 + THIRTY_DAYS_MS;
+        assert_eq!(chain.record(&tid).unwrap().expires, exp1);
+
+        // 1. Renew while still active (now < exp1): extends from existing expires!
+        let t_active = t0 + 10_000;
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::Renew {
+                token_id: tid,
+                collection_id: GATED_COLL,
+                term_index: 0,
+                price: 10_000,
+                payee: Some(Payee::Public(PAYEE)),
+                payee_opening: None,
+                treasury: Some(TREASURY),
+                fee_bps: DEFAULT_FEE_BPS,
+                now: t_active,
+            },
+        );
+        let exp2 = exp1 + THIRTY_DAYS_MS;
+        assert_eq!(chain.record(&tid).unwrap().expires, exp2);
+        assert_eq!(chain.balance(PAYEE), 9_750);
+        assert_eq!(chain.balance(TREASURY), 250 + 250);
+
+        // 2. Renew after lapse (now > exp2) for 1-year term: extends from now + ONE_YEAR_MS!
+        let t_lapsed = exp2 + 5_000_000;
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::Renew {
+                token_id: tid,
+                collection_id: GATED_COLL,
+                term_index: 1,
+                price: 100_000,
+                payee: Some(Payee::Public(PAYEE)),
+                payee_opening: None,
+                treasury: Some(TREASURY),
+                fee_bps: DEFAULT_FEE_BPS,
+                now: t_lapsed,
+            },
+        );
+        assert_eq!(chain.record(&tid).unwrap().expires, t_lapsed + ONE_YEAR_MS);
+        // 100,000 * 2.5% = 2,500 treasury fee, 97,500 to PAYEE.
+        assert_eq!(chain.balance(PAYEE), 9_750 + 97_500);
+        assert_eq!(chain.balance(TREASURY), 250 + 250 + 2_500);
+    }
+
+    #[test]
+    fn expired_ticket_cannot_decrypt_post_expiry_epoch_and_renewal_reopens_it() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 200_000);
+
+        // Owner builds backward epoch hash chain: K(3) -> K(2) -> K(1).
+        let k3: [u8; 32] = sha256(b"owner-secret-seed-epoch-3");
+        let k2: [u8; 32] = prev_epoch_key(&k3);
+        let k1: [u8; 32] = prev_epoch_key(&k2);
+
+        // Epoch 1 published: creator commits head_commit(K(1)).
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::SetHeadCommit {
+                collection_id: GATED_COLL,
+                epoch: 1,
+                commit: head_commit(&k1),
+            },
+        );
+        assert_eq!(chain.collection_by_id(&GATED_COLL).head_epoch, 1);
+        assert_eq!(chain.collection_by_id(&GATED_COLL).head_commit, head_commit(&k1));
+
+        // Bob buys a 30-day ticket at t0 = 1_000_000; box office hands over K(1) in sealed.
+        let t0 = 1_000_000;
+        let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, t0, &k1);
+        let bob_ticket_e1 = chain.record(&tid).unwrap();
+        assert_eq!(head_commit(&k1), chain.collection_by_id(&GATED_COLL).head_commit);
+        // Bob holds K(1) and can open Epoch 1.
+        assert_eq!(epoch_key_at(&k1, 1, 1), Some(k1));
+
+        // Time advances past expiry -> Epoch 2 published while Bob's ticket is expired.
+        let t_expired = bob_ticket_e1.expires + 60_000;
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::SetHeadCommit {
+                collection_id: GATED_COLL,
+                epoch: 2,
+                commit: head_commit(&k2),
+            },
+        );
+        // Publisher skips expired ticket (t_expired >= bob_ticket.expires): Bob is NOT in Epoch 2 ring.
+        assert!(t_expired >= chain.record(&tid).unwrap().expires);
+        // With only K(1), Bob cannot derive K(2) -> cannot decrypt content published after expiry!
+        assert_eq!(epoch_key_at(&k1, 1, 2), None);
+        assert_ne!(head_commit(&k1), chain.collection_by_id(&GATED_COLL).head_commit);
+
+        // Bob renews after expiry.
+        let t_renew = t_expired + 10_000;
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::Renew {
+                token_id: tid,
+                collection_id: GATED_COLL,
+                term_index: 0,
+                price: 10_000,
+                payee: Some(Payee::Public(PAYEE)),
+                payee_opening: None,
+                treasury: Some(TREASURY),
+                fee_bps: DEFAULT_FEE_BPS,
+                now: t_renew,
+            },
+        );
+        let renewed = chain.record(&tid).unwrap();
+        assert!(t_renew < renewed.expires);
+
+        // Epoch 3 published: Bob's ticket is live again, so ring wraps K(3) to Bob's holder_key.
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::SetHeadCommit {
+                collection_id: GATED_COLL,
+                epoch: 3,
+                commit: head_commit(&k3),
+            },
+        );
+        assert_eq!(head_commit(&k3), chain.collection_by_id(&GATED_COLL).head_commit);
+        // From K(3), Bob derives K(2) (published while lapsed!) and K(1) — renewal reopens lapsed content!
+        assert_eq!(epoch_key_at(&k3, 3, 3), Some(k3));
+        assert_eq!(epoch_key_at(&k3, 3, 2), Some(k2));
+        assert_eq!(epoch_key_at(&k3, 3, 1), Some(k1));
+    }
+
+    #[test]
+    #[should_panic(expected = "treasury does not match program config")]
+    fn accept_offer_refuses_wrong_treasury() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        let target = OfferTarget::Collection {
+            collection_id: GATED_COLL,
+            term_index: 0,
+        };
+        let hk = test_holder_key(0x21);
+        let offer_id = derive_offer_id(&target, &hk, &REFUND, 1);
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price: 10_000,
+                owner: None,
+                holder_key: hk,
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 1,
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: b"wrap".to_vec(),
+                pay_to: PAY_TO,
+                treasury: ALICE, // tampered!
+                fee_bps: DEFAULT_FEE_BPS,
+                now: 1_000_000,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "fee_bps does not match program config")]
+    fn accept_offer_refuses_tampered_fee_bps() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 20_000);
+        let target = OfferTarget::Collection {
+            collection_id: GATED_COLL,
+            term_index: 0,
+        };
+        let hk = test_holder_key(0x21);
+        let offer_id = derive_offer_id(&target, &hk, &REFUND, 1);
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price: 10_000,
+                owner: None,
+                holder_key: hk,
+                refund: REFUND,
+                expires_at: 5_000_000,
+                nonce: 1,
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: b"wrap".to_vec(),
+                pay_to: PAY_TO,
+                treasury: TREASURY,
+                fee_bps: 0, // tampered!
+                now: 1_000_000,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "head epoch must strictly advance")]
+    fn set_head_commit_rejects_non_advancing_epoch() {
+        let mut chain = setup_gated_chain();
+        let k1 = sha256(b"k1");
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::SetHeadCommit {
+                collection_id: GATED_COLL,
+                epoch: 1,
+                commit: head_commit(&k1),
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::SetHeadCommit {
+                collection_id: GATED_COLL,
+                epoch: 1,
+                commit: head_commit(&k1),
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "only collection creator can update head commit")]
+    fn set_head_commit_refused_for_non_creator() {
+        let mut chain = setup_gated_chain();
+        let k1 = sha256(b"k1");
+        chain.run_instruction(
+            BOB,
+            true,
+            [],
+            Instruction::SetHeadCommit {
+                collection_id: GATED_COLL,
+                epoch: 1,
+                commit: head_commit(&k1),
+            },
+        );
     }
 }
