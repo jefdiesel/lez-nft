@@ -34,7 +34,7 @@ use lee_core::{
 };
 use lez_nft_core::{
     AuthorityOp, AuthorizedProgram, CollectionId, CollectionRecord, Effect, Instruction,
-    LinkedAuthority, Message, NameTarget, NftRecord, Payee, TokenId, collection_address,
+    LinkedAuthority, Message, NftRecord, Payee, TokenId, collection_address,
     collection_seed, config_address, config_seed, deed_address, deed_seed, linked_owner_tag,
     owner_tag, record_owner_tag, serial_token_id, token_address, token_seed,
 };
@@ -822,15 +822,8 @@ impl Client {
             json!({
                 "program": l.program.to_string(),
                 "target": hex::encode(l.target),
+                "authority_actor": l.authority_actor.to_string(),
                 "record_actor": l.record_actor.to_string(),
-                "name_target": match l.name_target {
-                    NameTarget::TopLevel { slot_id } => json!({ "kind": "top_level", "slot_id": hex::encode(slot_id) }),
-                    NameTarget::Subname { parent_id, sub_id } => json!({
-                        "kind": "subname",
-                        "parent_id": hex::encode(parent_id),
-                        "sub_id": hex::encode(sub_id),
-                    }),
-                },
             })
         });
         Ok(json!({
@@ -844,6 +837,7 @@ impl Client {
             "shielded": record.shielded,
             "expires": record.expires,
             "frozen": record.frozen,
+            "deed_account": record.deed_account.map(|a| a.to_string()),
             "sealed": sealed,
             "readable": opened.is_some(),
             "content": opened.as_deref().map(content_value),

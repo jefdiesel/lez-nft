@@ -2,6 +2,8 @@
 
 `VERSION = 3` · Target runtime: **LEZ v0.4.0** (actor model) · **RISC Zero 3.1.0** · Encoding: **Borsh 1.5.7**.
 
+> Encodings changed on branch `v3-lez04` to match the LNS registry; see `ENCODING-CHANGES.md`.
+
 ---
 
 ## 1. Overview & Actor Model
@@ -70,16 +72,11 @@ pub enum Payee {
     Private { npk: [u8; 32], vpk: Vec<u8> },// 0x01 || npk (32) || u32 len || vpk (1184)
 }
 
-pub enum NameTarget {
-    TopLevel { slot_id: [u8; 32] },                       // 0x00 || slot_id (32)
-    Subname { parent_id: [u8; 32], sub_id: [u8; 32] },    // 0x01 || parent_id (32) || sub_id (32)
-}
-
-pub struct LinkedAuthority {
+pub struct LinkedAuthority {                // 128 bytes, = names_core::nft::LinkedAuthority
     pub program: AccountId,                 // 32 bytes (registry program ID)
-    pub target: [u8; 32],                   // 32 bytes (must equal name_target.target_id())
-    pub record_actor: AccountId,            // 32 bytes (registry record PDA)
-    pub name_target: NameTarget,            // 33 or 65 bytes
+    pub authority_actor: AccountId,         // 32 bytes (registry settings PDA: the only AuthoritySync sender)
+    pub target: [u8; 32],                   // 32 bytes (the name's slot_id; top-level names only)
+    pub record_actor: AccountId,            // 32 bytes (registry record PDA: receives the transfer hook)
 }
 
 pub struct NftRecord {
@@ -89,10 +86,11 @@ pub struct NftRecord {
     pub collection: Option<([u8; 32], u32)>,// 1 + [36] bytes
     pub content: Vec<u8>,                   // u32 len + bytes (<= 10 KiB)
     pub sealed: Vec<u8>,                    // u32 len + bytes (<= 8 KiB)
-    pub linked: Option<LinkedAuthority>,    // 1 + [129 | 161] bytes
+    pub linked: Option<LinkedAuthority>,    // 1 + [128] bytes
     pub shielded: bool,                     // 1 byte
     pub expires: u64,                       // 8 bytes LE (u64::MAX for non-expiring)
     pub frozen: bool,                       // 1 byte (authority freeze flag)
+    pub deed_account: Option<AccountId>,    // 1 + [32] bytes (private deed PDA while shielded)
 }
 
 pub struct PrivateDeed {
@@ -122,7 +120,7 @@ pub struct CollectionRecord {
 |---:|---|---|---|
 | `0` | `Message::Instruction(Instruction)` | `(signer, NFT)` | Root call (`input.from.is_none()`), `input.is_authorized()` |
 | `1` | `Message::Effect(Effect)` | `(pda, NFT)` | Internal only (`input.from_own_program()`) |
-| `2` | `Message::AuthoritySync(AuthorityOp)` | `(token_pda, NFT)` | `input.from == Some(Actor::new(linked.record_actor, linked.program))` (and `Config` check on `Mint`) |
+| `2` | `Message::AuthoritySync(AuthorityOp)` | `(token_pda, NFT)` | `input.from == Some(Actor::new(linked.authority_actor, linked.program))` (and `Config` check on `Mint`) |
 | `3` | `Message::ReadState` | Any `(actor, NFT)` | Chained call (`input.from.is_some()`); replies with `StateReply` + lent grant |
 | `4` | `Message::RequireHolder { tag, now }` | `(token_pda, NFT)` | Any caller; asserts owner == `tag`, `!frozen`, and if `now == Some(t)`, `t < expires` + `[t, t + TIME_WINDOW_MS)` |
 
@@ -141,20 +139,20 @@ pub struct CollectionRecord {
 
 ### 4.2 `AuthorityOp` Variants (`0x02 || tag || fields`)
 
-Sent synchronously from `(linked.record_actor, linked.program)` to `(token_pda, NFT_PROGRAM)`.
+Sent synchronously from `(linked.authority_actor, linked.program)` (the registry's settings PDA) to `(token_pda, NFT_PROGRAM)`.
 
 | Tag | Variant | Fields | Auth & Rules |
 |---:|---|---|---|
-| `0` | `Mint` | `token_id, owner, linked, collection, content, expires` | Asserts `pre_state.is_empty()`, `linked.target == linked.name_target.target_id()`, `from == (linked.record_actor, linked.program)`. Emits `Effect::RequireAuthority` to `(config_address(NFT), NFT)` (caller must declare `config_pda`). |
+| `0` | `Mint` | `token_id, owner, linked, content, expires` | Asserts `pre_state.is_empty()` and `from == (linked.authority_actor, linked.program)`; sets `collection = Some((lns_collection_id(linked.program), 0))`. Emits `Effect::RequireAuthority` to `(config_address(NFT), NFT)` (caller must declare `config_pda`). |
 | `1` | `Transfer` | `token_id, new_owner` | Existing linked token only; asserts `!shielded` and `!frozen`. Updates `owner`, clears `sealed`. No callback. |
 | `2` | `Burn` | `token_id` | Existing linked token only. Empties `token_pda`. Permitted even if `frozen` or `shielded` so lapsed re-registration / legacy `Claim` overwrites always burn cleanly (stale `PrivateDeed` expires at `deed.expires`). |
 | `3` | `SetExpiry` | `token_id, expires` | Existing linked token only. Updates `record.expires` (extending past `now` unfreezes out of grace). Allowed while `shielded`. |
-| `4` | `Shield` | `token_id, deed_account, expires` | Existing linked token only; asserts `!shielded`, `!frozen`, and `deed_account != public_pda(deed_seed)`. Sets `shielded = true`, `expires`, and sends seeded `Effect::WriteDeed` to private PDA `deed_account`. |
-| `5` | `Unshield` | `token_id, deed_account` | Existing linked token only; asserts `shielded`. Sets `shielded = false` and sends seeded `Effect::ClearDeed` to `deed_account`. |
-| `6` | `RefreshDeed` | `token_id, deed_account, expires` | Existing linked token only; asserts `shielded`. Updates `record.expires` and sends seeded `Effect::UpdateDeed` to `deed_account`. |
+| `4` | `Shield` | `token_id, deed_account, expires` | Existing linked token only; asserts `!shielded`, `!frozen`, and `deed_account != public_pda(deed_seed)`. Sets `shielded = true`, `deed_account`, `expires`, and sends seeded `Effect::WriteDeed` to private PDA `deed_account`. |
+| `5` | `Unshield` | `token_id` | Existing linked token only; asserts `shielded`. Sets `shielded = false`, takes the stored `deed_account`, and sends seeded `Effect::ClearDeed` to it. |
+| `6` | `RefreshShielded` | `token_id, expires` | Existing linked token only; asserts `shielded`. Updates `record.expires` and sends seeded `Effect::UpdateDeed` to the stored `deed_account`. |
 | `7` | `SetFrozen` | `token_id, frozen` | Existing linked token only. Sets explicit `record.frozen` flag. |
 
-> **Privacy note on `deed_account`:** `AuthorityOp::Shield`, `Unshield`, and `RefreshDeed` take `deed_account: AccountId` rather than raw `(npk, vpk)`. Passing raw `(npk, vpk)` across the public boundary would expose the holder's 1,184-byte viewing key and link all shielded deeds together. Instead, `(token_pda, NFT)` rejects the public PDA address for `deed_seed(token_id)` and sends `.with_pda_seeds([deed_seed(token_id)])`, so LEZ v0.4.0's `private_seed_grant` guarantees inside the proof that `deed_account` is a private PDA genuinely derived from `(NFT, deed_seed(token_id))` and owned by the prover.
+> **Privacy note on `deed_account`:** `AuthorityOp::Shield` takes `deed_account: AccountId` (stored for `Unshield` and `RefreshShielded`) rather than raw `(npk, vpk)`. Passing raw `(npk, vpk)` across the public boundary would expose the holder's 1,184-byte viewing key and link all shielded deeds together. Instead, `(token_pda, NFT)` rejects the public PDA address for `deed_seed(token_id)` and sends `.with_pda_seeds([deed_seed(token_id)])`, so LEZ v0.4.0's `private_seed_grant` guarantees inside the proof that `deed_account` is a private PDA genuinely derived from `(NFT, deed_seed(token_id))` and owned by the prover.
 
 ### 4.3 Outbound Registry Hook (`RegistryTransferHook`)
 
@@ -162,7 +160,7 @@ When a holder transfers a linked token directly through `lez_nft` (Path B), `(to
 
 ```text
 0x03                             // names_core::Message::NftTransferHook discriminant
-|| name_target                   // 0x00 || slot_id (32)  OR  0x01 || parent_id (32) || sub_id (32)
+|| id                            // [u8; 32] = linked.target (the name's slot_id); 137 bytes in all
 || token_id                      // [u8; 32]
 || expected_old_owner            // [u8; 32]
 || new_owner                     // [u8; 32]
@@ -182,7 +180,7 @@ When a holder transfers a linked token directly through `lez_nft` (Path B), `(to
   ──Sync──▶ (record_pda, REGISTRY)
                ├──Sync──▶ (token_pda, NFT) [Message::AuthoritySync(AuthorityOp::*)]
                │             ├── (Mint only) ──Sync──▶ (config_pda, NFT) [RequireAuthority]
-               │             └── (Shield/Unshield/RefreshDeed) ──Sync+pda_seed──▶ (deed_pda, NFT)
+               │             └── (Shield/Unshield/RefreshShielded) ──Sync+pda_seed──▶ (deed_pda, NFT)
                └── ... (page / bucket / settings)
 ```
 
@@ -231,8 +229,8 @@ All vectors below are verified by unit tests in `core/src/lib.rs`:
 
 1. **`PrivateDeed`** (`version = 3`, `collection_id = [0xCC; 32]`, `token_id = [0xAA; 32]`, `expires = 0x0102_0304_0506_0708`, 73 bytes):
    `03 || CC*32 || AA*32 || 08 07 06 05 04 03 02 01`
-2. **`RegistryTransferHook`** (`TopLevel { slot_id: [0x11; 32] }`, `token_id = [0xAA; 32]`, `old = [0x10; 32]`, `new = [0x20; 32]`, `now = 1000`, 138 bytes):
-   `03 || 00 || 11*32 || AA*32 || 10*32 || 20*32 || E8 03 00 00 00 00 00 00`
+2. **`RegistryTransferHook`** (`id = [0x11; 32]`, `token_id = [0xAA; 32]`, `old = [0x10; 32]`, `new = [0x20; 32]`, `now = 1000`, 137 bytes):
+   `03 || 11*32 || AA*32 || 10*32 || 20*32 || E8 03 00 00 00 00 00 00`
 3. **`Message::AuthoritySync(AuthorityOp::Transfer)`** (`token_id = [0xAA; 32]`, `new_owner = [0xBB; 32]`, 66 bytes):
    `02 01 || AA*32 || BB*32`
 4. **`Message::AuthoritySync(AuthorityOp::Burn)`** (`token_id = [0xAA; 32]`, 34 bytes):
@@ -241,10 +239,10 @@ All vectors below are verified by unit tests in `core/src/lib.rs`:
    `02 03 || AA*32 || E8 03 00 00 00 00 00 00`
 6. **`Message::AuthoritySync(AuthorityOp::Shield)`** (`token_id = [0xAA; 32]`, `deed_account = [0xDD; 32]`, `expires = 1000`, 74 bytes):
    `02 04 || AA*32 || DD*32 || E8 03 00 00 00 00 00 00`
-7. **`Message::AuthoritySync(AuthorityOp::Unshield)`** (`token_id = [0xAA; 32]`, `deed_account = [0xDD; 32]`, 66 bytes):
-   `02 05 || AA*32 || DD*32`
-8. **`Message::AuthoritySync(AuthorityOp::RefreshDeed)`** (`token_id = [0xAA; 32]`, `deed_account = [0xDD; 32]`, `expires = 1000`, 74 bytes):
-   `02 06 || AA*32 || DD*32 || E8 03 00 00 00 00 00 00`
+7. **`Message::AuthoritySync(AuthorityOp::Unshield)`** (`token_id = [0xAA; 32]`, 34 bytes):
+   `02 05 || AA*32`
+8. **`Message::AuthoritySync(AuthorityOp::RefreshShielded)`** (`token_id = [0xAA; 32]`, `expires = 1000`, 42 bytes):
+   `02 06 || AA*32 || E8 03 00 00 00 00 00 00`
 9. **`Message::AuthoritySync(AuthorityOp::SetFrozen)`** (`token_id = [0xAA; 32]`, `frozen = true`, 35 bytes):
    `02 07 || AA*32 || 01`
 10. **`Message::ReadState`** (1 byte):
