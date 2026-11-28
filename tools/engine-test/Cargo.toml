@@ -1,0 +1,24 @@
+[package]
+name = "lez_nft_gate_engine_test"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# Runs the real lez_nft guest ELF through LEZ v0.4.0's state machine (real signatures,
+# real native-token transfers, real PDA evidence), with no chain, network or proving:
+# the LNS gate ticket flows. `cargo run --release` from this folder.
+[workspace]
+
+[dependencies]
+lez_nft_core = { path = "../../core" }
+lez_nft_methods = { path = "../../methods" }
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0" }
+lee = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.0" }
+borsh = "1.5.7"
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std"] }
+
+# Same patches LEZ applies, so the guest matches what the zone builds.
+[patch.crates-io]
+keccak = { git = "https://github.com/logos-blockchain/sponges", rev = "3a56e99771beedf04946eab21a4a62adc2951377" }
+curve25519-dalek = { git = "https://github.com/risc0/curve25519-dalek", rev = "385adda1fa3b66d9aaa8b8fcc99ddc324d33ba32" }
+crypto-bigint = { git = "https://github.com/risc0/RustCrypto-crypto-bigint", rev = "3ab63a6f1048833f7047d5a50532e4a4cc789384" }

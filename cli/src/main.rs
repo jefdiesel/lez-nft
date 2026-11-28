@@ -1079,7 +1079,8 @@ impl Client {
                                 token(&serial_token_id(&collection_id, serial));
                             }
                             Instruction::Mint { token_id, .. }
-                            | Instruction::Transfer { token_id, .. } => {
+                            | Instruction::Transfer { token_id, .. }
+                            | Instruction::TransferTicket { token_id, .. } => {
                                 token(&token_id);
                             }
                             Instruction::MintHouseTicket { collection_id, .. } => {
@@ -1087,10 +1088,12 @@ impl Client {
                             }
                             Instruction::AcceptOffer {
                                 offer_id, target, ..
-                            } => match target {
-                                OfferTarget::Collection { .. } => token(&offer_token_id(&offer_id)),
-                                OfferTarget::Token { token_id } => token(&token_id),
-                            },
+                            } => {
+                                match target {
+                                    OfferTarget::Collection { .. } => token(&offer_token_id(&offer_id)),
+                                    OfferTarget::Token { token_id } => token(&token_id),
+                                };
+                            }
                             _ => {}
                         }
                     }
@@ -1790,13 +1793,18 @@ async fn run(cli: Cli) -> Result<Value> {
                     None,
                 ),
             };
-            let instruction = Instruction::Transfer {
-                token_id,
-                new_owner,
-                sealed,
-                now,
-                linked_target,
-                holder_key,
+            // A gated ticket moves with the receiver's holder key and the key wrap (TransferTicket);
+            // everything else keeps the v3 Transfer wire format.
+            let instruction = match holder_key {
+                Some(holder_key) => Instruction::TransferTicket {
+                    token_id,
+                    new_owner,
+                    holder_key,
+                    sealed: sealed
+                        .ok_or_else(|| anyhow!("a gated ticket needs --sealed (the content key wrapped to the new holder key)"))?,
+                    now: now_ms(),
+                },
+                None => Instruction::Transfer { token_id, new_owner, sealed, now, linked_target },
             };
             let (tx, block) = client
                 .send_message(mentions, &extra_programs, AsyncDelivery::default(), &instruction)

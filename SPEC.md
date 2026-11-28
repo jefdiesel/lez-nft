@@ -42,7 +42,7 @@ Limits & constants:
 - `MAX_AUTHORITIES: usize = 32`
 - `MAX_TERMS: usize = 16`
 - `VPK_LEN: usize = 1184` / `HOLDER_KEY_LEN: usize = 1184` (ML-KEM-768 encapsulation key)
-- `DEFAULT_FEE_BPS: u16 = 250` (2.5% protocol fee out of `BPS_DENOMINATOR = 10_000`)
+- `DEFAULT_FEE_BPS: u16 = 250` (2.5% protocol fee out of `BPS_DENOMINATOR = 10_000`). The fee rounds **up**: `fee = ceil(amount * fee_bps / 10_000)`, `net = amount - fee` (`compute_fee_split`), the same as the registry's `sale_split` (`price.div_ceil(40)`) at 2.5%.
 - `TIME_WINDOW_MS: u64 = 600_000` (10 minutes; bounded validity window `[now, now + TIME_WINDOW_MS)`)
 - `REGISTRY_NFT_TRANSFER_HOOK_TAG: u8 = 3` (variant index of `names_core::Message::NftTransferHook`)
 
@@ -171,7 +171,7 @@ pub struct OfferRecord {
 | `0` | `CreateCollection` | `collection_id, payee, price, supply, content, gated, terms` | Refuses `collection_id` reserved by any authority in `Config`. Gated collections require `1..=16` positive-duration terms and `price == 0`. |
 | `1` | `MintFromCollection` | `collection_id, serial, price, payee, payee_opening, owner, treasury, fee_bps` | Refused on gated collections. If `price > 0`, splits `fee_bps` to `treasury` and remainder to `payee` (verified against `Config`). |
 | `2` | `Mint` | `token_id, owner, content, sealed` | Mints an unlinked one-off (`expires = u64::MAX`, `frozen = false`, `shielded = false`). |
-| `3` | `Transfer` | `token_id, new_owner, sealed, now, linked_target, holder_key` | Gated tickets require `holder_key`, non-empty `sealed`, and `now < expires`; clears `ask`. Linked tokens require `linked_target`, `now < expires`, and emit `RegistryTransferHook`. Refuses house tickets, `shielded`, or `frozen`. |
+| `3` | `Transfer` | `token_id, new_owner, sealed, now, linked_target` | Wire unchanged from v3 (the registry's clients hand-encode it). Linked tokens require `linked_target`, `now < expires`, and emit `RegistryTransferHook`. Gated tickets are refused (`gated token transfer requires holder_key`): use `TransferTicket`. Refuses house tickets, `shielded`, or `frozen`. |
 | `4` | `Burn` | `token_id` | Unlinked, unshielded, unfrozen tokens only. Refused on linked tokens. |
 | `5` | `Shield` | `token_id, deed_account` | Unlinked, unshielded, unfrozen tokens only. Writes `PrivateDeed` to private PDA `deed_account` via `private_seed_grant`. |
 | `6` | `Unshield` | `token_id, deed_account` | Unlinked, shielded tokens only. Clears `PrivateDeed` in `deed_account`. |
@@ -179,10 +179,11 @@ pub struct OfferRecord {
 | `8` | `MakeOffer` | `target, price, owner, holder_key, refund, expires_at, nonce` | Escrows `price` into public `offer_pda`; validates collection/token target; stores `OfferRecord`. |
 | `9` | `CancelOffer` | `offer_id, now` | Buyer anytime (`now: None`) or anyone at/after `expires_at` (`now: Some(t)` with bounded window). Consumes offer and refunds full `price` to `refund`. |
 | `10` | `MintHouseTicket` | `collection_id, holder_key` | Creator only; one per gated collection (`house_ticket_token_id`, serial 0); non-transferable and non-sellable. |
-| `11` | `AcceptOffer` | `offer_id, target, sealed, pay_to, treasury, fee_bps, now` | Box office (creator) mints next serial (`expires = now + term.duration_ms`) or holder transfers; requires non-empty `sealed`; pays `(100% - fee_bps)` to `pay_to` and `fee_bps` to `treasury`; consumes offer; bounded `now`. |
+| `11` | `AcceptOffer` | `offer_id, target, sealed, pay_to, treasury, fee_bps, now` | Box office (creator) mints next serial (`expires = now + term.duration_ms`) or holder transfers; requires non-empty `sealed`; pays `(100% - fee_bps)` to `pay_to` and `fee_bps` to `treasury`; consumes offer; bounded `now`. `pay_to` is chosen by the accepter and not checked against the collection payee (a public transaction cannot credit an unbound private payee), so whoever holds the creator key (the box office) decides where first-sale money goes. |
 | `12` | `SetAsk` | `token_id, ask` | Holder sets or clears optional resale ask price (refused on house ticket, shielded, or frozen). |
-| `13` | `Renew` | `token_id, collection_id, term_index, price, payee, payee_opening, treasury, fee_bps, now` | Holder pays term price (split to `payee` + `treasury`); sets `expires = max(expires, now) + duration_ms`; bounded `now`. |
+| `13` | `Renew` | `token_id, collection_id, term_index, price, payee, payee_opening, treasury, fee_bps, now` | Holder pays term price (split to `payee` + `treasury`); sets `expires = max(expires, now) + duration_ms`; bounded `now`. Refused while the ticket is shielded (its private deed would keep the old `expires`). |
 | `14` | `SetHeadCommit` | `collection_id, epoch, commit` | Creator advances `head_epoch` (strictly increasing) and sets non-zero `head_commit`. |
+| `15` | `TransferTicket` | `token_id, new_owner, holder_key, sealed, now` | Gift of a gated ticket: holder only; writes the receiver's 1,184-byte `holder_key` and non-empty `sealed` (current key wrapped to it); requires `now < expires` (bounded window); clears `ask`. Refuses house tickets, `shielded`, `frozen`. |
 
 ### 4.2 `AuthorityOp` Variants (`0x02 || tag || fields`)
 

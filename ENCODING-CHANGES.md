@@ -68,3 +68,38 @@ when they are listed).
 The byte-for-byte agreement is checked in `tools/engine-test/src/crosscheck.rs`
 (encode with one crate, decode with the other). The same hex for `Mint` is pinned
 in both repos' unit tests.
+
+## LNS gate v1 (branch `gate-v1`, on `v3-lez04` 3562907)
+
+Tickets for members-only LNS sites (design notes kept outside this repo).
+Unit tests plus the gate flows in `tools/engine-test` (this repo) on the LEZ v0.4.0 engine.
+
+**Unchanged on purpose:** `Instruction::Transfer` (variant 3) keeps its v3 bytes, so the
+registry CLI's and Basecamp module's hand-encoded linked transfer (`encode_lez_nft_transfer`,
+pinned hex) still decodes. Gated tickets move with the new `TransferTicket` instead.
+Every `AuthorityOp`, `RegistryTransferHook`, `LinkedAuthority`, PDA seed and owner tag is
+unchanged.
+
+| Item | v3 (3562907) | gate-v1 |
+|---|---|---|
+| `Config` | `version ‖ admin ‖ authorities` | appends `treasury(32) ‖ fee_bps(u16 LE)` |
+| `CollectionRecord` | `… ‖ content` | appends `gated(bool) ‖ terms(Vec<Term{duration_ms u64, price u128}>) ‖ head_commit(32) ‖ head_epoch(u32)` |
+| `NftRecord` | `… ‖ deed_account` | appends `holder_key(Vec<u8>, empty or 1,184 B) ‖ ask(Option<u128>)` |
+| `Instruction::CreateCollection` (0) | `… ‖ content` | appends `gated ‖ terms` |
+| `Instruction::MintFromCollection` (1) | `… ‖ owner` | appends `treasury(Option<AccountId>) ‖ fee_bps(u16)`; a paid mint now pays `fee_bps` to the treasury (checked against `Config`) |
+| `Instruction::Configure` (7) | `admin ‖ authorities` | appends `treasury ‖ fee_bps` |
+| New instructions | — | `MakeOffer` (8), `CancelOffer` (9), `MintHouseTicket` (10), `AcceptOffer` (11), `SetAsk` (12), `Renew` (13), `SetHeadCommit` (14), `TransferTicket` (15) |
+| New account | — | `OfferRecord` at `offer_address(program, offer_id)` (seed `SHA-256("lez-nft/v3/offer/" ‖ offer_id)`), escrow in its native balance |
+| Fee rounding | — | `compute_fee_split` rounds the fee **up**, the same as the registry's `sale_split` |
+
+**Who must follow:**
+- Registry `tools/engine-test`: its lez_nft `Configure` needs `treasury, fee_bps` (two
+  lines; with that, the 50-step flow runs on gate-v1, see the gate-v1 report).
+- Registry deploy kit (`deploy/lib.py`, `deploy.sh`, `params.toml`): the lez_nft `Configure`
+  it sends must append `treasury ‖ fee_bps`; pick the LNS treasury and 250.
+- Anything that decodes `Config`, `CollectionRecord` or `NftRecord` with strict borsh (the
+  lez_nft CLI and Basecamp module here; the Names Wallet / web app if they read tokens):
+  the appended fields make old decoders fail with trailing bytes.
+- The lez_nft CLI here is updated (`make-offer`, `accept-offer`, `cancel-offer`,
+  `mint-house-ticket`, `set-ask`, `renew`, `set-head-commit`; `transfer --holder-key` sends
+  `TransferTicket`). The Basecamp module and app are not.

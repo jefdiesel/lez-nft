@@ -342,12 +342,13 @@ pub enum Instruction {
         content: Vec<u8>,
         sealed: Vec<u8>,
     },
-    /// 3: Transfers a token to `new_owner`.
-    /// - For gated tickets: `holder_key` (1,184 B), non-empty `sealed`, and `now`
-    ///   (`now < expires`) are all required; `ask` is cleared.
+    /// 3: Transfers a token to `new_owner`. The wire format is unchanged from v3
+    /// (the registry's clients encode it by hand for linked transfers).
     /// - For linked tokens: `linked_target` MUST be `Some(linked.target)`,
     ///   `now` MUST be `Some(t)` with `t < record.expires`, and `(token_pda, NFT)`
     ///   synchronously notifies `(linked.record_actor, linked.program)`.
+    /// - Gated tickets are refused here (they need a new holder key): use
+    ///   [`Instruction::TransferTicket`].
     /// Refused if `shielded`, `frozen`, or a house ticket.
     Transfer {
         token_id: TokenId,
@@ -355,7 +356,6 @@ pub enum Instruction {
         sealed: Option<Vec<u8>>,
         now: Option<u64>,
         linked_target: Option<[u8; 32]>,
-        holder_key: Option<Vec<u8>>,
     },
     /// 4: Destroys an unlinked, unshielded, unfrozen token.
     /// Refused on linked tokens (must be burned via `AuthorityOp::Burn`).
@@ -449,6 +449,17 @@ pub enum Instruction {
         collection_id: CollectionId,
         epoch: u32,
         commit: [u8; 32],
+    },
+    /// 15: Gives a gated ticket to `new_owner` (a gift): the holder writes the receiver's
+    /// fresh `holder_key` (1,184 B, from their receive code) and `sealed`, the current
+    /// content key wrapped to it, in the same transaction. Requires `now < expires`
+    /// (bounded window); clears `ask`. Refused if shielded, frozen, or a house ticket.
+    TransferTicket {
+        token_id: TokenId,
+        new_owner: OwnerTag,
+        holder_key: Vec<u8>,
+        sealed: Vec<u8>,
+        now: u64,
     },
 }
 
@@ -1000,7 +1011,9 @@ pub fn is_house_ticket(record: &NftRecord) -> bool {
 }
 
 /// Computes `(fee, net)` for `amount` at `fee_bps` basis points (out of 10,000).
-/// Always satisfies `fee + net == amount` without `u128` overflow.
+/// The fee rounds UP, like the LNS registry's `sale_split` (`price.div_ceil(40)` at 2.5%),
+/// so the same 2.5% is charged on every sale in both programs. Always satisfies
+/// `fee + net == amount` and `fee <= amount`, without `u128` overflow.
 #[must_use]
 pub fn compute_fee_split(amount: u128, fee_bps: u16) -> (u128, u128) {
     assert!(
@@ -1008,14 +1021,11 @@ pub fn compute_fee_split(amount: u128, fee_bps: u16) -> (u128, u128) {
         "fee_bps exceeds {BPS_DENOMINATOR}"
     );
     let bps = u128::from(fee_bps);
-    let fee = amount
-        .checked_mul(bps)
-        .map(|v| v / BPS_DENOMINATOR)
-        .unwrap_or_else(|| {
-            let q = amount / BPS_DENOMINATOR;
-            let r = amount % BPS_DENOMINATOR;
-            q * bps + (r * bps) / BPS_DENOMINATOR
-        });
+    // amount = q * D + r with r < D, so ceil(amount * bps / D) = q * bps + ceil(r * bps / D)
+    // and neither term overflows (q * bps <= amount, r * bps < D * D).
+    let q = amount / BPS_DENOMINATOR;
+    let r = amount % BPS_DENOMINATOR;
+    let fee = q * bps + (r * bps).div_ceil(BPS_DENOMINATOR);
     (fee, amount - fee)
 }
 
@@ -1279,24 +1289,45 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
                 &Effect::Mint(record),
             ))
         }
+        Instruction::TransferTicket {
+            token_id,
+            new_owner,
+            holder_key,
+            sealed,
+            now,
+        } => {
+            check_content(&[], &sealed);
+            assert_eq!(
+                holder_key.len(),
+                HOLDER_KEY_LEN,
+                "holder key must be {HOLDER_KEY_LEN} bytes"
+            );
+            Response::keep_state().send(effect_msg(
+                token_address(&program, &token_id),
+                program,
+                token_seed(&token_id),
+                &Effect::Transfer {
+                    token_id,
+                    signer: owner_tag(&token_id, &signer),
+                    linked_target: None,
+                    new_owner,
+                    sealed: Some(sealed),
+                    now: Some(now),
+                    holder_key: Some(holder_key),
+                },
+            ))
+        }
         Instruction::Transfer {
             token_id,
             new_owner,
             sealed,
             now,
             linked_target,
-            holder_key,
         } => {
             if let Some(sealed) = &sealed {
                 check_content(&[], sealed);
             }
-            if let Some(hk) = &holder_key {
-                assert_eq!(
-                    hk.len(),
-                    HOLDER_KEY_LEN,
-                    "holder key must be {HOLDER_KEY_LEN} bytes"
-                );
-            }
+            let holder_key: Option<Vec<u8>> = None;
             let signer_tag = match &linked_target {
                 Some(target) => linked_owner_tag(target, &signer),
                 None => owner_tag(&token_id, &signer),
@@ -2483,6 +2514,9 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
                 "linked token must be renewed through its linked authority"
             );
             assert!(!is_house_ticket(&record), "house ticket does not renew");
+            // A shielded ticket's private deed carries its own copy of `expires`; renewing here would
+            // leave that copy stale, so the holder unshields first (same rule as sale and transfer).
+            assert!(!record.shielded, "ticket is shielded; unshield before renewal");
             assert!(
                 record
                     .collection
@@ -3190,7 +3224,6 @@ mod tests {
                 sealed: Some(b"for bob".to_vec()),
                 now: None,
                 linked_target: None,
-                holder_key: None,
             },
         );
         let record = chain.record(&TOKEN_A).expect("exists");
@@ -3215,7 +3248,6 @@ mod tests {
                 sealed: None,
                 now: None,
                 linked_target: None,
-                holder_key: None,
             },
         );
     }
@@ -3769,7 +3801,6 @@ mod tests {
                 sealed: None,
                 now: Some(now),
                 linked_target: Some(SLOT_A),
-                holder_key: None,
             },
         );
 
@@ -3812,7 +3843,6 @@ mod tests {
                 sealed: None,
                 now: Some(1_000_000),
                 linked_target: Some(SLOT_A),
-                holder_key: None,
             },
         );
     }
@@ -3833,7 +3863,6 @@ mod tests {
                 sealed: None,
                 now: None,
                 linked_target: Some(SLOT_A),
-                holder_key: None,
             },
         );
     }
@@ -3854,7 +3883,6 @@ mod tests {
                 sealed: None,
                 now: Some(1_000),
                 linked_target: None,
-                holder_key: None,
             },
         );
     }
@@ -3875,7 +3903,6 @@ mod tests {
                 sealed: None,
                 now: Some(1_000),
                 linked_target: Some(SLOT_A),
-                holder_key: None,
             },
         );
     }
@@ -3913,7 +3940,6 @@ mod tests {
                 sealed: None,
                 now: Some(2_000),
                 linked_target: Some(SLOT_A),
-                holder_key: None,
             },
         );
         assert_eq!(chain.record(&TOKEN_A).unwrap().owner, linked_owner_tag(&SLOT_A, &BOB));
@@ -3943,7 +3969,6 @@ mod tests {
                 sealed: None,
                 now: Some(2_000),
                 linked_target: Some(SLOT_A),
-                holder_key: None,
             },
         );
     }
@@ -3980,7 +4005,6 @@ mod tests {
                 sealed: None,
                 now: Some(2_000),
                 linked_target: Some(SLOT_A),
-                holder_key: None,
             },
         );
         assert_eq!(chain.record(&TOKEN_A).unwrap().owner, linked_owner_tag(&SLOT_A, &BOB));
@@ -4100,7 +4124,6 @@ mod tests {
                 sealed: None,
                 now: None,
                 linked_target: None,
-                holder_key: None,
             },
         );
     }
@@ -4521,7 +4544,6 @@ mod tests {
             sealed: None,
             now: Some(1_000),
             linked_target: Some([0x11; 32]),
-            holder_key: None,
         });
         let expected: Vec<u8> = [
             &[0x00, 0x03][..],                                 // Message::Instruction + Instruction::Transfer
@@ -4531,8 +4553,7 @@ mod tests {
             &[0x01],                                           // now = Some
             &[0xE8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 1000 LE
             &[0x01],                                           // linked_target = Some
-            &[0x11; 32],                                       // slot_id
-            &[0x00],                                           // holder_key = None
+            &[0x11; 32],                                       // slot_id (unchanged from v3: the registry's clients pin these bytes)
         ]
         .concat();
         assert_eq!(to_bytes(&msg), expected);
@@ -4567,11 +4588,18 @@ mod tests {
         assert_eq!(compute_fee_split(10_000, 250), (250, 9_750));
         assert_eq!(compute_fee_split(100_000, 250), (2_500, 97_500));
         assert_eq!(compute_fee_split(1_000, 250), (25, 975));
-        assert_eq!(compute_fee_split(999, 250), (24, 975));
-        assert_eq!(compute_fee_split(39, 250), (0, 39));
-        // No overflow even at u128::MAX.
-        let (fee, net) = compute_fee_split(u128::MAX, 250);
-        assert_eq!(fee.checked_add(net), Some(u128::MAX));
+        assert_eq!(compute_fee_split(999, 250), (25, 974));
+        assert_eq!(compute_fee_split(39, 250), (1, 38));
+        assert_eq!(compute_fee_split(1, 250), (1, 0));
+        assert_eq!(compute_fee_split(3_000_017, 250), (75_001, 2_925_016));
+        assert_eq!(compute_fee_split(5_000, 0), (0, 5_000));
+        assert_eq!(compute_fee_split(5_000, 10_000), (5_000, 0));
+        // The same split as the registry's `sale_split` (fee = ceil(price / 40)) at 2.5%.
+        for price in [0u128, 1, 39, 40, 41, 79, 80, 99, 1_000, 3_000_017, 12_345_678, u128::MAX - 1, u128::MAX] {
+            let (fee, net) = compute_fee_split(price, 250);
+            assert_eq!(fee, price.div_ceil(40), "registry rounding for {price}");
+            assert_eq!(fee.checked_add(net), Some(price));
+        }
     }
 
     #[test]
@@ -4673,13 +4701,12 @@ mod tests {
             ALICE,
             true,
             [],
-            Instruction::Transfer {
+            Instruction::TransferTicket {
                 token_id: tid,
                 new_owner: owner_tag(&tid, &BOB),
-                sealed: Some(b"wrapped".to_vec()),
-                now: Some(1_000),
-                linked_target: None,
-                holder_key: Some(test_holder_key(0x66)),
+                holder_key: test_holder_key(0x66),
+                sealed: b"wrapped".to_vec(),
+                now: 1_000,
             },
         );
     }
@@ -5318,13 +5345,12 @@ mod tests {
             BOB,
             true,
             [],
-            Instruction::Transfer {
+            Instruction::TransferTicket {
                 token_id: tid,
                 new_owner: owner_tag(&tid, &CHARLIE),
-                sealed: Some(b"gift-wrap".to_vec()),
-                now: Some(2_000_000),
-                linked_target: None,
-                holder_key: Some(charlie_hk.clone()),
+                holder_key: charlie_hk.clone(),
+                sealed: b"gift-wrap".to_vec(),
+                now: 2_000_000,
             },
         );
         let rec = chain.record(&tid).unwrap();
@@ -5344,13 +5370,12 @@ mod tests {
             BOB,
             true,
             [],
-            Instruction::Transfer {
+            Instruction::TransferTicket {
                 token_id: tid,
                 new_owner: owner_tag(&tid, &CHARLIE),
-                sealed: Some(vec![]),
-                now: Some(2_000_000),
-                linked_target: None,
-                holder_key: Some(test_holder_key(0x72)),
+                holder_key: test_holder_key(0x72),
+                sealed: vec![],
+                now: 2_000_000,
             },
         );
     }
@@ -5371,7 +5396,6 @@ mod tests {
                 sealed: Some(b"wrap".to_vec()),
                 now: Some(2_000_000),
                 linked_target: None,
-                holder_key: None,
             },
         );
     }
@@ -5645,5 +5669,16 @@ mod tests {
                 commit: head_commit(&k1),
             },
         );
+    }
+
+    #[test]
+    fn gate_epoch_chain_vectors_match_the_publisher() {
+        // The same vectors are pinned in lns-gateway `test/gate.test.mjs`.
+        let k = [0x42u8; 32];
+        let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex(head_commit(&k)), "00a2a6447c79de1fa487e0d191b76b89a73646852c6ff648a03ee990a2cdafd4");
+        assert_eq!(hex(prev_epoch_key(&k)), "d14e5de090252a2f1417b8e8aba4e3e8e9ca82381672c761f5fb24142abbc14a");
+        assert_eq!(epoch_key_at(&k, 7, 6), Some(prev_epoch_key(&k)));
+        assert_eq!(epoch_key_at(&k, 6, 7), None);
     }
 }
