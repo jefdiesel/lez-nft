@@ -77,6 +77,7 @@ const OFFER_ID_DOMAIN: &[u8] = b"lez-nft/v3/offer-id/";
 const OFFER_TOKEN_DOMAIN: &[u8] = b"lez-nft/v3/offer-token/";
 const OFFER_BUYER_DOMAIN: &[u8] = b"lez-nft/v3/offer-buyer";
 const HOUSE_TOKEN_DOMAIN: &[u8] = b"lez-nft/v3/house/";
+const TICKET_INDEX_DOMAIN: &[u8] = b"lez-nft/v3/ticket-index/";
 const SERIAL_DOMAIN: &[u8] = b"lez-nft/v3/serial/";
 const OWNER_TAG_DOMAIN: &[u8] = b"lez-nft/v3/owner";
 const CREATOR_TAG_DOMAIN: &[u8] = b"lez-nft/v3/creator";
@@ -260,6 +261,27 @@ pub enum OfferTarget {
     },
     /// 1: Secondary resale of an existing gated ticket token.
     Token { token_id: TokenId },
+    /// 2: Renewal of an existing ticket for `terms[term_index]`, settled by the box
+    /// office like a first sale: the accept extends `expires` AND writes the newest
+    /// content key, wrapped to the ticket's holder key, into `sealed` in the same
+    /// transaction, so content published while it was lapsed opens at once.
+    Renewal {
+        collection_id: CollectionId,
+        token_id: TokenId,
+        term_index: u8,
+    },
+}
+
+/// Serial -> token id for a gated collection's tickets, stored at
+/// [`ticket_index_address`]. First-sale ticket ids are `offer_token_id(offer_id)`,
+/// so this is how a publisher lists every ticket from chain state alone:
+/// serials `1..=minted`, plus the house ticket at `house_ticket_token_id`.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct TicketIndex {
+    pub version: u8,
+    pub collection_id: CollectionId,
+    pub serial: u32,
+    pub token_id: TokenId,
 }
 
 /// An escrowed offer stored at [`offer_address`]. Escrowed funds sit in the
@@ -429,28 +451,14 @@ pub enum Instruction {
         token_id: TokenId,
         ask: Option<u128>,
     },
-    /// 13: Ticket holder renews an active or expired gated ticket for `terms[term_index]`.
-    /// Splits `fee_bps` to `treasury` and the remainder to the collection payee, and
-    /// extends `expires = max(expires, now) + duration_ms`. Bounded `now`.
-    Renew {
-        token_id: TokenId,
-        collection_id: CollectionId,
-        term_index: u8,
-        price: u128,
-        payee: Option<Payee>,
-        payee_opening: Option<[u8; 32]>,
-        treasury: Option<AccountId>,
-        fee_bps: u16,
-        now: u64,
-    },
-    /// 14: Collection creator updates `head_epoch` and `head_commit` after publishing
+    /// 13: Collection creator updates `head_epoch` and `head_commit` after publishing
     /// a new gated content epoch.
     SetHeadCommit {
         collection_id: CollectionId,
         epoch: u32,
         commit: [u8; 32],
     },
-    /// 15: Gives a gated ticket to `new_owner` (a gift): the holder writes the receiver's
+    /// 14: Gives a gated ticket to `new_owner` (a gift): the holder writes the receiver's
     /// fresh `holder_key` (1,184 B, from their receive code) and `sealed`, the current
     /// content key wrapped to it, in the same transaction. Requires `now < expires`
     /// (bounded window); clears `ask`. Refused if shielded, frozen, or a house ticket.
@@ -624,6 +632,7 @@ pub enum Effect {
         creator: OwnerTag,
         offer_id: OfferId,
         price: u128,
+        pay_to: AccountId,
         new_owner: OwnerTag,
         holder_key: Vec<u8>,
         sealed: Vec<u8>,
@@ -645,22 +654,26 @@ pub enum Effect {
         signer: OwnerTag,
         ask: Option<u128>,
     },
-    /// 23: Verifies term price and payee on `collection_pda` and forwards
-    /// [`Effect::ExtendExpiry`] to `token_pda`.
-    RenewTicket {
+    /// 23: Box-office renewal step on `collection_pda`: verifies creator, term price and
+    /// `pay_to` (the collection's payee), and forwards [`Effect::RenewTicket`].
+    AcceptRenewal {
         collection_id: CollectionId,
         token_id: TokenId,
-        signer: OwnerTag,
         term_index: u8,
+        creator: OwnerTag,
         price: u128,
-        payee: Option<[u8; 32]>,
+        pay_to: AccountId,
+        holder_key: Vec<u8>,
+        sealed: Vec<u8>,
         now: u64,
     },
-    /// 24: Extends `record.expires = max(record.expires, now) + duration_ms` on `token_pda`.
-    ExtendExpiry {
+    /// 24: On `token_pda`: `expires = max(expires, now) + duration_ms` and writes the new
+    /// `sealed`, if the ticket still has `holder_key` (the key the offer was made for).
+    RenewTicket {
         token_id: TokenId,
         collection_id: CollectionId,
-        signer: OwnerTag,
+        holder_key: Vec<u8>,
+        sealed: Vec<u8>,
         duration_ms: u64,
         now: u64,
     },
@@ -670,6 +683,21 @@ pub enum Effect {
         creator: OwnerTag,
         epoch: u32,
         commit: [u8; 32],
+    },
+    /// 26: Writes a [`TicketIndex`] at `ticket_index_address` (from the collection PDA).
+    WriteTicketIndex(TicketIndex),
+    /// 27: Validates a renewal offer's term and price against `CollectionRecord`.
+    ValidateRenewalOffer {
+        collection_id: CollectionId,
+        term_index: u8,
+        price: u128,
+    },
+    /// 28: Validates a renewal offer against the ticket: gated, in `collection_id`, not the
+    /// house ticket, and still holding `holder_key`.
+    ValidateRenewalTicket {
+        token_id: TokenId,
+        collection_id: CollectionId,
+        holder_key: Vec<u8>,
     },
 }
 
@@ -1001,6 +1029,18 @@ pub fn house_ticket_token_id(collection_id: &CollectionId) -> TokenId {
     hash_parts(&[HOUSE_TOKEN_DOMAIN, collection_id])
 }
 
+/// The PDA seed of a gated collection's serial -> token id entry.
+#[must_use]
+pub fn ticket_index_seed(collection_id: &CollectionId, serial: u32) -> PdaSeed {
+    PdaSeed::new(hash_parts(&[TICKET_INDEX_DOMAIN, collection_id, &serial.to_le_bytes()]))
+}
+
+/// The account holding [`TicketIndex`] for `(collection_id, serial)`.
+#[must_use]
+pub fn ticket_index_address(program: &AccountId, collection_id: &CollectionId, serial: u32) -> AccountId {
+    AccountId::for_public_pda(program, &ticket_index_seed(collection_id, serial))
+}
+
 /// Returns `true` iff `record` is a collection's non-transferable box-office house ticket.
 #[must_use]
 pub fn is_house_ticket(record: &NftRecord) -> bool {
@@ -1132,6 +1172,12 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
                 assert!(
                     !has_paid_term || payee.is_some(),
                     "a priced gated collection needs a payee"
+                );
+                // Sales and renewals are paid to `pay_to`, which the program checks against this
+                // account; a public transaction cannot credit an unbound private payee.
+                assert!(
+                    matches!(payee, None | Some(Payee::Public(_))),
+                    "a gated collection is paid to a public account"
                 );
             } else {
                 assert!(terms.is_empty(), "only gated collections have terms");
@@ -1423,7 +1469,9 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
             let offer_pda = offer_address(&program, &offer_id);
             let recipient_owner = owner.unwrap_or_else(|| match &target {
                 OfferTarget::Collection { .. } => owner_tag(&offer_token_id(&offer_id), &signer),
-                OfferTarget::Token { token_id } => owner_tag(token_id, &signer),
+                OfferTarget::Token { token_id } | OfferTarget::Renewal { token_id, .. } => {
+                    owner_tag(token_id, &signer)
+                }
             });
             let buyer = offer_buyer_tag(&offer_id, &signer);
             let mut resp = Response::keep_state();
@@ -1467,6 +1515,34 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
                         token_seed(token_id),
                         &Effect::ValidateTokenOffer {
                             token_id: *token_id,
+                        },
+                    ));
+                }
+                OfferTarget::Renewal {
+                    collection_id,
+                    token_id,
+                    term_index,
+                } => {
+                    // The term exists and the price covers it; the ticket check (still in this
+                    // collection, still holding `holder_key`) runs again at the accept.
+                    resp = resp.send(effect_msg(
+                        collection_address(&program, collection_id),
+                        program,
+                        collection_seed(collection_id),
+                        &Effect::ValidateRenewalOffer {
+                            collection_id: *collection_id,
+                            term_index: *term_index,
+                            price,
+                        },
+                    ));
+                    resp = resp.send(effect_msg(
+                        token_address(&program, token_id),
+                        program,
+                        token_seed(token_id),
+                        &Effect::ValidateRenewalTicket {
+                            token_id: *token_id,
+                            collection_id: *collection_id,
+                            holder_key: holder_key.clone(),
                         },
                     ));
                 }
@@ -1562,9 +1638,8 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
                 "fee_bps exceeds {BPS_DENOMINATOR}"
             );
             let signer_tag = match &target {
-                OfferTarget::Collection { collection_id, .. } => {
-                    creator_tag(collection_id, &signer)
-                }
+                OfferTarget::Collection { collection_id, .. }
+                | OfferTarget::Renewal { collection_id, .. } => creator_tag(collection_id, &signer),
                 OfferTarget::Token { token_id } => owner_tag(token_id, &signer),
             };
             Response::keep_state().send(effect_msg(
@@ -1593,77 +1668,6 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
                 ask,
             },
         )),
-        Instruction::Renew {
-            token_id,
-            collection_id,
-            term_index,
-            price,
-            payee,
-            payee_opening,
-            treasury,
-            fee_bps,
-            now,
-        } => {
-            let mut resp = Response::keep_state();
-            if price > 0 {
-                let payee_ref = payee.as_ref().expect("a paid renewal names the payee");
-                if let Payee::Private { vpk, .. } = payee_ref {
-                    assert!(vpk.len() == VPK_LEN, "a viewing key is {VPK_LEN} bytes");
-                }
-                let treasury_acct = treasury.expect("a paid renewal names the treasury");
-                let (fee, net) = compute_fee_split(price, fee_bps);
-                let to = payee_ref.account(payee_opening);
-                let payer_balance = Actor::native_balance(signer);
-                assert!(
-                    input.grants.contains(&payer_balance),
-                    "payer must authorize native balance transfer"
-                );
-                if net > 0 {
-                    resp = resp.send(
-                        SyncMessage::new(
-                            payer_balance,
-                            &native_token::Message::Transfer { to, amount: net },
-                        )
-                        .with_lent_grant(input),
-                    );
-                }
-                if fee > 0 {
-                    resp = resp.send(
-                        SyncMessage::new(
-                            payer_balance,
-                            &native_token::Message::Transfer {
-                                to: treasury_acct,
-                                amount: fee,
-                            },
-                        )
-                        .with_lent_grant(input),
-                    );
-                }
-                resp = resp.send(effect_msg(
-                    config_address(&program),
-                    program,
-                    config_seed(),
-                    &Effect::RequireFeeConfig {
-                        treasury: treasury_acct,
-                        fee_bps,
-                    },
-                ));
-            }
-            resp.send(effect_msg(
-                collection_address(&program, &collection_id),
-                program,
-                collection_seed(&collection_id),
-                &Effect::RenewTicket {
-                    collection_id,
-                    token_id,
-                    signer: owner_tag(&token_id, &signer),
-                    term_index,
-                    price,
-                    payee: payee.as_ref().map(Payee::hash),
-                    now,
-                },
-            ))
-        }
         Instruction::SetHeadCommit {
             collection_id,
             epoch,
@@ -1680,6 +1684,39 @@ fn handle_instruction(input: &ReceiveInput, instruction: Instruction) -> Respons
             },
         )),
     }
+}
+
+/// A gated sale or renewal pays `pay_to`, which must be the collection's own payee.
+fn require_collection_payee(record: &CollectionRecord, price: u128, pay_to: AccountId) {
+    if price > 0 {
+        assert_eq!(
+            record.payee,
+            Some(Payee::Public(pay_to)),
+            "pay_to is not the collection's payee"
+        );
+    }
+}
+
+/// A ticket the box office may renew: gated, in `collection_id`, not the house ticket, not
+/// shielded (its private deed keeps its own `expires`), not frozen, and still holding the
+/// `holder_key` the renewal offer (and the box office's key wrap) was made for.
+fn require_renewable_ticket(record: &NftRecord, collection_id: &CollectionId, holder_key: &[u8]) {
+    assert!(
+        record.linked.is_none(),
+        "linked token must be renewed through its linked authority"
+    );
+    assert!(!record.holder_key.is_empty(), "token is not a gated ticket");
+    assert!(!is_house_ticket(record), "house ticket does not renew");
+    assert!(
+        record.collection.is_some_and(|(cid, _)| cid == *collection_id),
+        "token does not belong to this collection"
+    );
+    assert!(!record.shielded, "ticket is shielded; unshield before renewal");
+    assert!(!record.frozen, "token is frozen");
+    assert_eq!(
+        record.holder_key, holder_key,
+        "the ticket's holder key changed since the renewal offer"
+    );
 }
 
 fn load_record(pre_data: &[u8]) -> NftRecord {
@@ -2320,7 +2357,28 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
                         creator: signer,
                         offer_id,
                         price: offer.price,
+                        pay_to,
                         new_owner: offer.owner,
+                        holder_key: offer.holder_key,
+                        sealed,
+                        now,
+                    },
+                )),
+                OfferTarget::Renewal {
+                    collection_id,
+                    token_id,
+                    term_index,
+                } => resp.send(effect_msg(
+                    collection_address(&program, &collection_id),
+                    program,
+                    collection_seed(&collection_id),
+                    &Effect::AcceptRenewal {
+                        collection_id,
+                        token_id,
+                        term_index,
+                        creator: signer,
+                        price: offer.price,
+                        pay_to,
                         holder_key: offer.holder_key,
                         sealed,
                         now,
@@ -2347,6 +2405,7 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
             creator,
             offer_id,
             price,
+            pay_to,
             new_owner,
             holder_key,
             sealed,
@@ -2372,6 +2431,7 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
                 .get(usize::from(term_index))
                 .expect("invalid term index");
             assert!(price >= term.price, "offer price is below term price");
+            require_collection_payee(&record, price, pay_to);
             let serial = record.minted + 1;
             record.minted = serial;
             let expires = now
@@ -2393,12 +2453,25 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
                 holder_key,
                 ask: None,
             };
-            Response::set_state(to_bytes(&record)).send(effect_msg(
-                token_address(&program, &token_id),
-                program,
-                token_seed(&token_id),
-                &Effect::Mint(ticket),
-            ))
+            let index = TicketIndex {
+                version: VERSION,
+                collection_id,
+                serial,
+                token_id,
+            };
+            Response::set_state(to_bytes(&record))
+                .send(effect_msg(
+                    token_address(&program, &token_id),
+                    program,
+                    token_seed(&token_id),
+                    &Effect::Mint(ticket),
+                ))
+                .send(effect_msg(
+                    ticket_index_address(&program, &collection_id, serial),
+                    program,
+                    ticket_index_seed(&collection_id, serial),
+                    &Effect::WriteTicketIndex(index),
+                ))
         }
         Effect::AcceptResale {
             token_id,
@@ -2453,13 +2526,15 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
             Response::set_state(to_bytes(&record))
                 .event(event(AskUpdated::SELECTOR_NAME, &AskUpdated { token_id, ask }))
         }
-        Effect::RenewTicket {
+        Effect::AcceptRenewal {
             collection_id,
             token_id,
-            signer,
             term_index,
+            creator,
             price,
-            payee,
+            pay_to,
+            holder_key,
+            sealed,
             now,
         } => {
             assert_eq!(
@@ -2472,33 +2547,35 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
                 borsh::from_slice(pre_data).expect("a collection account holds a valid record");
             assert_eq!(record.collection_id, collection_id, "collection id mismatch");
             assert!(record.gated, "collection is not gated");
+            assert_eq!(
+                record.creator, creator,
+                "only collection creator can accept renewal offers"
+            );
             let term = record
                 .terms
                 .get(usize::from(term_index))
                 .expect("invalid term index");
-            assert_eq!(price, term.price, "renewal price does not match term");
-            assert_eq!(
-                payee,
-                record.payee.as_ref().map(Payee::hash),
-                "renewal payee does not match collection"
-            );
+            assert!(price >= term.price, "offer price is below term price");
+            require_collection_payee(&record, price, pay_to);
             Response::keep_state().send(effect_msg(
                 token_address(&program, &token_id),
                 program,
                 token_seed(&token_id),
-                &Effect::ExtendExpiry {
+                &Effect::RenewTicket {
                     token_id,
                     collection_id,
-                    signer,
+                    holder_key,
+                    sealed,
                     duration_ms: term.duration_ms,
                     now,
                 },
             ))
         }
-        Effect::ExtendExpiry {
+        Effect::RenewTicket {
             token_id,
             collection_id,
-            signer,
+            holder_key,
+            sealed,
             duration_ms,
             now,
         } => {
@@ -2509,27 +2586,14 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
             );
             let mut record = load_record(pre_data);
             assert_eq!(record.token_id, token_id, "token id mismatch");
-            assert!(
-                record.linked.is_none(),
-                "linked token must be renewed through its linked authority"
-            );
-            assert!(!is_house_ticket(&record), "house ticket does not renew");
-            // A shielded ticket's private deed carries its own copy of `expires`; renewing here would
-            // leave that copy stale, so the holder unshields first (same rule as sale and transfer).
-            assert!(!record.shielded, "ticket is shielded; unshield before renewal");
-            assert!(
-                record
-                    .collection
-                    .is_some_and(|(cid, _)| cid == collection_id),
-                "token does not belong to this collection"
-            );
-            assert_eq!(record.owner, signer, "signer does not own this token");
-            assert!(!record.frozen, "token is frozen");
+            require_renewable_ticket(&record, &collection_id, &holder_key);
             let base = record.expires.max(now);
             let new_expires = base
                 .checked_add(duration_ms)
                 .expect("ticket expiry overflows u64");
             record.expires = new_expires;
+            // The key handover: the box office wraps its newest key to the ticket's holder key.
+            record.sealed = sealed;
             let resp = Response::set_state(to_bytes(&record)).event(event(
                 ExpiryUpdated::SELECTOR_NAME,
                 &ExpiryUpdated {
@@ -2538,6 +2602,55 @@ fn handle_effect(input: &ReceiveInput, effect: Effect) -> Response {
                 },
             ));
             bounded_window(resp, now)
+        }
+        Effect::ValidateRenewalOffer {
+            collection_id,
+            term_index,
+            price,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                collection_address(&program, &collection_id),
+                "the collection account does not match its id"
+            );
+            assert!(!pre_data.is_empty(), "collection does not exist");
+            let record: CollectionRecord =
+                borsh::from_slice(pre_data).expect("a collection account holds a valid record");
+            assert!(record.gated, "collection is not gated");
+            let term = record
+                .terms
+                .get(usize::from(term_index))
+                .expect("invalid term index");
+            assert!(price >= term.price, "offer price is below term price");
+            Response::keep_state()
+        }
+        Effect::ValidateRenewalTicket {
+            token_id,
+            collection_id,
+            holder_key,
+        } => {
+            assert_eq!(
+                input.receiver.account_id,
+                token_address(&program, &token_id),
+                "the token account does not match its id"
+            );
+            let record = load_record(pre_data);
+            require_renewable_ticket(&record, &collection_id, &holder_key);
+            Response::keep_state()
+        }
+        Effect::WriteTicketIndex(index) => {
+            assert_eq!(
+                input.from,
+                Some(Actor::new(collection_address(&program, &index.collection_id), program)),
+                "ticket index writes must come from the collection PDA"
+            );
+            assert_eq!(
+                input.receiver.account_id,
+                ticket_index_address(&program, &index.collection_id, index.serial),
+                "the ticket index account does not match its serial"
+            );
+            assert!(pre_data.is_empty(), "ticket index already written");
+            Response::set_state(to_bytes(&index))
         }
         Effect::SetHeadCommit {
             collection_id,
@@ -3051,6 +3164,13 @@ mod tests {
                 .states
                 .get(&Actor::new(offer_address(&PROGRAM, offer_id), PROGRAM))?;
             (!data.is_empty()).then(|| borsh::from_slice(data).expect("valid OfferRecord"))
+        }
+
+        fn ticket_index(&self, cid: &CollectionId, serial: u32) -> Option<TicketIndex> {
+            let data = self
+                .states
+                .get(&Actor::new(ticket_index_address(&PROGRAM, cid, serial), PROGRAM))?;
+            (!data.is_empty()).then(|| borsh::from_slice(data).expect("valid TicketIndex"))
         }
 
         fn deed(&self, deed_account: AccountId) -> Option<PrivateDeed> {
@@ -4810,7 +4930,7 @@ mod tests {
                 offer_id,
                 target,
                 sealed: wrapped.clone(),
-                pay_to: PAY_TO,
+                pay_to: PAYEE,
                 treasury: TREASURY,
                 fee_bps: DEFAULT_FEE_BPS,
                 now,
@@ -4820,7 +4940,7 @@ mod tests {
         // Offer consumed, escrow emptied, exact 97.5% / 2.5% split paid.
         assert_eq!(chain.offer(&offer_id), None);
         assert_eq!(chain.balance(offer_pda), 0);
-        assert_eq!(chain.balance(PAY_TO), 9_750);
+        assert_eq!(chain.balance(PAYEE), 9_750);
         assert_eq!(chain.balance(TREASURY), 250);
         assert_eq!(chain.last_validity.timestamps.start(), Some(now));
         assert_eq!(
@@ -4838,6 +4958,11 @@ mod tests {
         assert_eq!(rec.expires, now + THIRTY_DAYS_MS);
         assert_eq!(rec.ask, None);
         assert_eq!(chain.collection_by_id(&GATED_COLL).minted, 1);
+        // Serial 1 -> this token id, so a publisher can list tickets from chain state.
+        assert_eq!(
+            chain.ticket_index(&GATED_COLL, 1),
+            Some(TicketIndex { version: VERSION, collection_id: GATED_COLL, serial: 1, token_id: tid })
+        );
     }
 
     #[test]
@@ -4873,7 +4998,7 @@ mod tests {
                 offer_id,
                 target,
                 sealed: vec![], // refused!
-                pay_to: PAY_TO,
+                pay_to: PAYEE,
                 treasury: TREASURY,
                 fee_bps: DEFAULT_FEE_BPS,
                 now: 1_000_000,
@@ -4914,7 +5039,7 @@ mod tests {
                 offer_id,
                 target: target.clone(),
                 sealed: b"wrap".to_vec(),
-                pay_to: PAY_TO,
+                pay_to: PAYEE,
                 treasury: TREASURY,
                 fee_bps: DEFAULT_FEE_BPS,
                 now: 1_000_000,
@@ -4929,7 +5054,7 @@ mod tests {
                 offer_id,
                 target,
                 sealed: b"wrap".to_vec(),
-                pay_to: PAY_TO,
+                pay_to: PAYEE,
                 treasury: TREASURY,
                 fee_bps: DEFAULT_FEE_BPS,
                 now: 1_000_001,
@@ -4970,7 +5095,7 @@ mod tests {
                 offer_id,
                 target,
                 sealed: b"wrap".to_vec(),
-                pay_to: PAY_TO,
+                pay_to: PAYEE,
                 treasury: TREASURY,
                 fee_bps: DEFAULT_FEE_BPS,
                 now: 1_000_000,
@@ -5117,7 +5242,7 @@ mod tests {
                 offer_id,
                 target,
                 sealed: b"wrap".to_vec(),
-                pay_to: PAY_TO,
+                pay_to: PAYEE,
                 treasury: TREASURY,
                 fee_bps: DEFAULT_FEE_BPS,
                 now: 5_000_000,
@@ -5163,7 +5288,7 @@ mod tests {
                 offer_id,
                 target,
                 sealed: sealed.to_vec(),
-                pay_to: PAY_TO,
+                pay_to: PAYEE,
                 treasury: TREASURY,
                 fee_bps: DEFAULT_FEE_BPS,
                 now,
@@ -5400,8 +5525,54 @@ mod tests {
         );
     }
 
+    /// The holder offers the term price for a renewal; the box office (ALICE) accepts with the
+    /// newest key wrapped to the ticket's holder key. Returns nothing; panics propagate.
+    fn renew_via_box_office(
+        chain: &mut Chain,
+        holder: AccountId,
+        tid: TokenId,
+        term_index: u8,
+        price: u128,
+        nonce: u64,
+        now: u64,
+        sealed: &[u8],
+        pay_to: AccountId,
+    ) {
+        let hk = chain.record(&tid).unwrap().holder_key;
+        let target = OfferTarget::Renewal { collection_id: GATED_COLL, token_id: tid, term_index };
+        let offer_id = derive_offer_id(&target, &hk, &REFUND, nonce);
+        chain.run_instruction(
+            holder,
+            true,
+            [Actor::native_balance(holder)],
+            Instruction::MakeOffer {
+                target: target.clone(),
+                price,
+                owner: None,
+                holder_key: hk,
+                refund: REFUND,
+                expires_at: now + 3_600_000,
+                nonce,
+            },
+        );
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: sealed.to_vec(),
+                pay_to,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now,
+            },
+        );
+    }
+
     #[test]
-    fn renew_extends_active_ticket_and_reopens_lapsed_ticket_with_exact_fee() {
+    fn renewal_extends_active_and_lapsed_tickets_hands_over_the_key_and_splits_the_fee() {
         let mut chain = setup_gated_chain();
         chain.fund(BOB, 200_000);
         let t0 = 1_000_000;
@@ -5409,140 +5580,150 @@ mod tests {
         let exp1 = t0 + THIRTY_DAYS_MS;
         assert_eq!(chain.record(&tid).unwrap().expires, exp1);
 
-        // 1. Renew while still active (now < exp1): extends from existing expires!
-        let t_active = t0 + 10_000;
-        chain.run_instruction(
-            BOB,
-            true,
-            [Actor::native_balance(BOB)],
-            Instruction::Renew {
-                token_id: tid,
-                collection_id: GATED_COLL,
-                term_index: 0,
-                price: 10_000,
-                payee: Some(Payee::Public(PAYEE)),
-                payee_opening: None,
-                treasury: Some(TREASURY),
-                fee_bps: DEFAULT_FEE_BPS,
-                now: t_active,
-            },
-        );
+        // 1. While active: extends from the current end date, and writes the newest key.
+        renew_via_box_office(&mut chain, BOB, tid, 0, 10_000, 2, t0 + 10_000, b"wrap-e2", PAYEE);
         let exp2 = exp1 + THIRTY_DAYS_MS;
-        assert_eq!(chain.record(&tid).unwrap().expires, exp2);
-        assert_eq!(chain.balance(PAYEE), 9_750);
+        let rec = chain.record(&tid).unwrap();
+        assert_eq!(rec.expires, exp2);
+        assert_eq!(rec.sealed, b"wrap-e2".to_vec(), "the renewal hands over the key itself");
+        assert_eq!(chain.balance(PAYEE), 9_750 + 9_750);
         assert_eq!(chain.balance(TREASURY), 250 + 250);
 
-        // 2. Renew after lapse (now > exp2) for 1-year term: extends from now + ONE_YEAR_MS!
+        // 2. After lapse, 1-year term: extends from now.
         let t_lapsed = exp2 + 5_000_000;
-        chain.run_instruction(
-            BOB,
-            true,
-            [Actor::native_balance(BOB)],
-            Instruction::Renew {
-                token_id: tid,
-                collection_id: GATED_COLL,
-                term_index: 1,
-                price: 100_000,
-                payee: Some(Payee::Public(PAYEE)),
-                payee_opening: None,
-                treasury: Some(TREASURY),
-                fee_bps: DEFAULT_FEE_BPS,
-                now: t_lapsed,
-            },
-        );
-        assert_eq!(chain.record(&tid).unwrap().expires, t_lapsed + ONE_YEAR_MS);
-        // 100,000 * 2.5% = 2,500 treasury fee, 97,500 to PAYEE.
-        assert_eq!(chain.balance(PAYEE), 9_750 + 97_500);
+        renew_via_box_office(&mut chain, BOB, tid, 1, 100_000, 3, t_lapsed, b"wrap-e5", PAYEE);
+        let rec = chain.record(&tid).unwrap();
+        assert_eq!(rec.expires, t_lapsed + ONE_YEAR_MS);
+        assert_eq!(rec.sealed, b"wrap-e5".to_vec());
+        assert_eq!(chain.balance(PAYEE), 9_750 + 9_750 + 97_500);
         assert_eq!(chain.balance(TREASURY), 250 + 250 + 2_500);
     }
 
     #[test]
-    fn expired_ticket_cannot_decrypt_post_expiry_epoch_and_renewal_reopens_it() {
+    fn renewal_reopens_content_published_while_lapsed_in_the_same_transaction() {
         let mut chain = setup_gated_chain();
         chain.fund(BOB, 200_000);
-
-        // Owner builds backward epoch hash chain: K(3) -> K(2) -> K(1).
         let k3: [u8; 32] = sha256(b"owner-secret-seed-epoch-3");
         let k2: [u8; 32] = prev_epoch_key(&k3);
         let k1: [u8; 32] = prev_epoch_key(&k2);
-
-        // Epoch 1 published: creator commits head_commit(K(1)).
-        chain.run_instruction(
-            ALICE,
-            true,
-            [],
-            Instruction::SetHeadCommit {
-                collection_id: GATED_COLL,
-                epoch: 1,
-                commit: head_commit(&k1),
-            },
-        );
-        assert_eq!(chain.collection_by_id(&GATED_COLL).head_epoch, 1);
-        assert_eq!(chain.collection_by_id(&GATED_COLL).head_commit, head_commit(&k1));
-
-        // Bob buys a 30-day ticket at t0 = 1_000_000; box office hands over K(1) in sealed.
         let t0 = 1_000_000;
         let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, t0, &k1);
-        let bob_ticket_e1 = chain.record(&tid).unwrap();
-        assert_eq!(head_commit(&k1), chain.collection_by_id(&GATED_COLL).head_commit);
-        // Bob holds K(1) and can open Epoch 1.
-        assert_eq!(epoch_key_at(&k1, 1, 1), Some(k1));
-
-        // Time advances past expiry -> Epoch 2 published while Bob's ticket is expired.
-        let t_expired = bob_ticket_e1.expires + 60_000;
-        chain.run_instruction(
-            ALICE,
-            true,
-            [],
-            Instruction::SetHeadCommit {
-                collection_id: GATED_COLL,
-                epoch: 2,
-                commit: head_commit(&k2),
-            },
-        );
-        // Publisher skips expired ticket (t_expired >= bob_ticket.expires): Bob is NOT in Epoch 2 ring.
-        assert!(t_expired >= chain.record(&tid).unwrap().expires);
-        // With only K(1), Bob cannot derive K(2) -> cannot decrypt content published after expiry!
+        // Epoch 2 is published while Bob's ticket is lapsed: his K(1) cannot open it.
+        let t_expired = chain.record(&tid).unwrap().expires + 60_000;
         assert_eq!(epoch_key_at(&k1, 1, 2), None);
-        assert_ne!(head_commit(&k1), chain.collection_by_id(&GATED_COLL).head_commit);
+        // The box office now holds K(3) (from its house ticket's ring entry) and wraps it into
+        // the renewal itself: from K(3) Bob derives K(2), the lapsed epoch, at once.
+        renew_via_box_office(&mut chain, BOB, tid, 0, 10_000, 2, t_expired, &k3, PAYEE);
+        let rec = chain.record(&tid).unwrap();
+        assert!(t_expired < rec.expires);
+        let handed: [u8; 32] = rec.sealed.as_slice().try_into().unwrap();
+        assert_eq!(epoch_key_at(&handed, 3, 2), Some(k2));
+        assert_eq!(epoch_key_at(&handed, 3, 1), Some(k1));
+    }
 
-        // Bob renews after expiry.
-        let t_renew = t_expired + 10_000;
+    #[test]
+    #[should_panic(expected = "pay_to is not the collection's payee")]
+    fn first_sale_refuses_a_pay_to_other_than_the_collection_payee() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 50_000);
+        let target = OfferTarget::Collection { collection_id: GATED_COLL, term_index: 0 };
+        let hk = test_holder_key(0x21);
+        let offer_id = derive_offer_id(&target, &hk, &REFUND, 1);
         chain.run_instruction(
             BOB,
             true,
             [Actor::native_balance(BOB)],
-            Instruction::Renew {
-                token_id: tid,
-                collection_id: GATED_COLL,
-                term_index: 0,
+            Instruction::MakeOffer {
+                target: target.clone(),
                 price: 10_000,
-                payee: Some(Payee::Public(PAYEE)),
-                payee_opening: None,
-                treasury: Some(TREASURY),
-                fee_bps: DEFAULT_FEE_BPS,
-                now: t_renew,
+                owner: None,
+                holder_key: hk,
+                refund: REFUND,
+                expires_at: 4_600_000,
+                nonce: 1,
             },
         );
-        let renewed = chain.record(&tid).unwrap();
-        assert!(t_renew < renewed.expires);
-
-        // Epoch 3 published: Bob's ticket is live again, so ring wraps K(3) to Bob's holder_key.
         chain.run_instruction(
             ALICE,
             true,
             [],
-            Instruction::SetHeadCommit {
-                collection_id: GATED_COLL,
-                epoch: 3,
-                commit: head_commit(&k3),
+            Instruction::AcceptOffer {
+                offer_id,
+                target,
+                sealed: b"wrap".to_vec(),
+                pay_to: PAY_TO,
+                treasury: TREASURY,
+                fee_bps: DEFAULT_FEE_BPS,
+                now: 1_000_000,
             },
         );
-        assert_eq!(head_commit(&k3), chain.collection_by_id(&GATED_COLL).head_commit);
-        // From K(3), Bob derives K(2) (published while lapsed!) and K(1) — renewal reopens lapsed content!
-        assert_eq!(epoch_key_at(&k3, 3, 3), Some(k3));
-        assert_eq!(epoch_key_at(&k3, 3, 2), Some(k2));
-        assert_eq!(epoch_key_at(&k3, 3, 1), Some(k1));
+    }
+
+    #[test]
+    #[should_panic(expected = "pay_to is not the collection's payee")]
+    fn renewal_refuses_a_pay_to_other_than_the_collection_payee() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 50_000);
+        let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, 1_000_000, b"wrap");
+        renew_via_box_office(&mut chain, BOB, tid, 0, 10_000, 2, 1_010_000, b"wrap2", PAY_TO);
+    }
+
+    #[test]
+    #[should_panic(expected = "the ticket's holder key changed since the renewal offer")]
+    fn renewal_offer_is_bound_to_the_holder_key_it_was_made_for() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 50_000);
+        let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, 1_000_000, b"wrap");
+        let target = OfferTarget::Renewal { collection_id: GATED_COLL, token_id: tid, term_index: 0 };
+        chain.run_instruction(
+            BOB,
+            true,
+            [Actor::native_balance(BOB)],
+            Instruction::MakeOffer {
+                target,
+                price: 10_000,
+                owner: None,
+                holder_key: test_holder_key(0x99),
+                refund: REFUND,
+                expires_at: 4_600_000,
+                nonce: 2,
+            },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "ticket is shielded; unshield before renewal")]
+    fn renewal_refuses_a_shielded_ticket() {
+        let mut chain = setup_gated_chain();
+        chain.fund(BOB, 50_000);
+        let tid = buy_first_sale_ticket(&mut chain, BOB, 0x21, 0, 10_000, 1, 1_000_000, b"wrap");
+        let mut rec = chain.record(&tid).unwrap();
+        rec.shielded = true;
+        chain
+            .states
+            .insert(Actor::new(token_address(&PROGRAM, &tid), PROGRAM), to_bytes(&rec).into());
+        renew_via_box_office(&mut chain, BOB, tid, 0, 10_000, 2, 1_010_000, b"wrap2", PAYEE);
+    }
+
+    #[test]
+    #[should_panic(expected = "a gated collection is paid to a public account")]
+    fn gated_collection_refuses_a_private_payee() {
+        let mut chain = Chain::default();
+        chain.configure_lns();
+        chain.run_instruction(
+            ALICE,
+            true,
+            [],
+            Instruction::CreateCollection {
+                collection_id: GATED_COLL,
+                payee: Some(Payee::Private { npk: [1; 32], vpk: vec![0; VPK_LEN] }),
+                price: 0,
+                supply: 10,
+                content: Vec::new(),
+                gated: true,
+                terms: standard_terms(),
+            },
+        );
     }
 
     #[test]
@@ -5578,7 +5759,7 @@ mod tests {
                 offer_id,
                 target,
                 sealed: b"wrap".to_vec(),
-                pay_to: PAY_TO,
+                pay_to: PAYEE,
                 treasury: ALICE, // tampered!
                 fee_bps: DEFAULT_FEE_BPS,
                 now: 1_000_000,
@@ -5619,7 +5800,7 @@ mod tests {
                 offer_id,
                 target,
                 sealed: b"wrap".to_vec(),
-                pay_to: PAY_TO,
+                pay_to: PAYEE,
                 treasury: TREASURY,
                 fee_bps: 0, // tampered!
                 now: 1_000_000,
@@ -5680,5 +5861,35 @@ mod tests {
         assert_eq!(hex(prev_epoch_key(&k)), "d14e5de090252a2f1417b8e8aba4e3e8e9ca82381672c761f5fb24142abbc14a");
         assert_eq!(epoch_key_at(&k, 7, 6), Some(prev_epoch_key(&k)));
         assert_eq!(epoch_key_at(&k, 6, 7), None);
+    }
+
+    #[test]
+    fn gate_pda_vectors_match_the_publisher() {
+        // The same vectors are pinned in lns-gateway `test/gate-chain.test.mjs`, which reads
+        // tickets from chain at publish time.
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let program = AccountId::new([0x4E; 32]);
+        let cid = [0xC0; 32];
+        assert_eq!(
+            hex(token_address(&program, &[0xAA; 32]).value()),
+            "892a2091971f83b6d9f32334a15676771e7e4800ed781bdc2a4a5461b3a899e7"
+        );
+        assert_eq!(
+            hex(collection_address(&program, &cid).value()),
+            "e231fcc885e1babac5ae40aaf4522e673abf2581c3fd1803d6ed4d06d7b3af5c"
+        );
+        assert_eq!(
+            hex(ticket_index_address(&program, &cid, 1).value()),
+            "3a882deb6e3c5ba332e07d0b503b5b8c5b45a07255d83cc37753f5428091d51d"
+        );
+        assert_eq!(
+            hex(&house_ticket_token_id(&cid)),
+            "23fdf4609b54d92fcf264cbfe4322b4a0daf94a2b0528ab3810aa783bb82e20c"
+        );
+        let index = TicketIndex { version: VERSION, collection_id: cid, serial: 7, token_id: [0xAA; 32] };
+        assert_eq!(
+            to_bytes(&index),
+            [&[VERSION][..], &cid, &7u32.to_le_bytes(), &[0xAA; 32]].concat()
+        );
     }
 }

@@ -88,8 +88,9 @@ unchanged.
 | `Instruction::CreateCollection` (0) | `… ‖ content` | appends `gated ‖ terms` |
 | `Instruction::MintFromCollection` (1) | `… ‖ owner` | appends `treasury(Option<AccountId>) ‖ fee_bps(u16)`; a paid mint now pays `fee_bps` to the treasury (checked against `Config`) |
 | `Instruction::Configure` (7) | `admin ‖ authorities` | appends `treasury ‖ fee_bps` |
-| New instructions | — | `MakeOffer` (8), `CancelOffer` (9), `MintHouseTicket` (10), `AcceptOffer` (11), `SetAsk` (12), `Renew` (13), `SetHeadCommit` (14), `TransferTicket` (15) |
-| New account | — | `OfferRecord` at `offer_address(program, offer_id)` (seed `SHA-256("lez-nft/v3/offer/" ‖ offer_id)`), escrow in its native balance |
+| New instructions | — | `MakeOffer` (8), `CancelOffer` (9), `MintHouseTicket` (10), `AcceptOffer` (11), `SetAsk` (12), `SetHeadCommit` (13), `TransferTicket` (14). Renewal is an offer (`OfferTarget::Renewal`, 2) the box office accepts, not a holder instruction |
+| New accounts | — | `OfferRecord` at `offer_address(program, offer_id)` (seed `SHA-256("lez-nft/v3/offer/" ‖ offer_id)`), escrow in its native balance; `TicketIndex {version, collection_id, serial u32, token_id}` at seed `SHA-256("lez-nft/v3/ticket-index/" ‖ collection_id ‖ serial_le4)` |
+| Gated collections | — | payee must be `None` or `Public`; first-sale and renewal accepts require `pay_to` = that payee |
 | Fee rounding | — | `compute_fee_split` rounds the fee **up**, the same as the registry's `sale_split` |
 
 **Who must follow:**

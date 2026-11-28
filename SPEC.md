@@ -136,6 +136,17 @@ pub struct CollectionRecord {
 pub enum OfferTarget {
     Collection { collection_id: [u8; 32], term_index: u8 }, // 0x00 || 32 || 1
     Token { token_id: [u8; 32] },                           // 0x01 || 32
+    Renewal { collection_id: [u8; 32], token_id: [u8; 32], term_index: u8 }, // 0x02 || 32 || 32 || 1
+}
+
+/// At ticket_index_address(program, collection_id, serial) =
+/// for_public_pda(program, SHA-256("lez-nft/v3/ticket-index/" || collection_id || serial_le4)),
+/// written by every first-sale accept, so a publisher lists tickets from chain state alone.
+pub struct TicketIndex {
+    pub version: u8,                        // 3
+    pub collection_id: [u8; 32],
+    pub serial: u32,                        // 1..=minted
+    pub token_id: [u8; 32],                 // offer_token_id(offer_id)
 }
 
 pub struct OfferRecord {
@@ -176,14 +187,13 @@ pub struct OfferRecord {
 | `5` | `Shield` | `token_id, deed_account` | Unlinked, unshielded, unfrozen tokens only. Writes `PrivateDeed` to private PDA `deed_account` via `private_seed_grant`. |
 | `6` | `Unshield` | `token_id, deed_account` | Unlinked, shielded tokens only. Clears `PrivateDeed` in `deed_account`. |
 | `7` | `Configure` | `admin, authorities, treasury, fee_bps` | First call requires `signer == admin`; updates require `signer == existing.admin`. Rejects duplicate programs, duplicate reserved collection IDs, or `fee_bps > 10_000`. |
-| `8` | `MakeOffer` | `target, price, owner, holder_key, refund, expires_at, nonce` | Escrows `price` into public `offer_pda`; validates collection/token target; stores `OfferRecord`. |
+| `8` | `MakeOffer` | `target, price, owner, holder_key, refund, expires_at, nonce` | Escrows `price` into public `offer_pda`; validates the target (first sale: term and price; resale: a gated ticket; renewal: term and price, and the ticket is in the collection, not the house ticket, not shielded or frozen, and still has `holder_key`); stores `OfferRecord`. |
 | `9` | `CancelOffer` | `offer_id, now` | Buyer anytime (`now: None`) or anyone at/after `expires_at` (`now: Some(t)` with bounded window). Consumes offer and refunds full `price` to `refund`. |
 | `10` | `MintHouseTicket` | `collection_id, holder_key` | Creator only; one per gated collection (`house_ticket_token_id`, serial 0); non-transferable and non-sellable. |
-| `11` | `AcceptOffer` | `offer_id, target, sealed, pay_to, treasury, fee_bps, now` | Box office (creator) mints next serial (`expires = now + term.duration_ms`) or holder transfers; requires non-empty `sealed`; pays `(100% - fee_bps)` to `pay_to` and `fee_bps` to `treasury`; consumes offer; bounded `now`. `pay_to` is chosen by the accepter and not checked against the collection payee (a public transaction cannot credit an unbound private payee), so whoever holds the creator key (the box office) decides where first-sale money goes. |
+| `11` | `AcceptOffer` | `offer_id, target, sealed, pay_to, treasury, fee_bps, now` | Requires non-empty `sealed` (the key handover); pays `(100% - fee_bps)` to `pay_to` and `fee_bps` (rounded up) to `treasury`; consumes the offer; bounded `now`. **First sale** (box office = creator): mints the next serial with `expires = now + duration` and writes its `TicketIndex`. **Renewal** (box office): `expires = max(expires, now) + duration` and `sealed` replaced, in the same transaction, so content published while lapsed opens at once; refused if the ticket's `holder_key` changed since the offer. For both, `pay_to` must be the collection's public payee (`pay_to is not the collection's payee`). **Resale** (holder): moves owner, `holder_key`, `sealed`; `pay_to` is the seller's choice. |
 | `12` | `SetAsk` | `token_id, ask` | Holder sets or clears optional resale ask price (refused on house ticket, shielded, or frozen). |
-| `13` | `Renew` | `token_id, collection_id, term_index, price, payee, payee_opening, treasury, fee_bps, now` | Holder pays term price (split to `payee` + `treasury`); sets `expires = max(expires, now) + duration_ms`; bounded `now`. Refused while the ticket is shielded (its private deed would keep the old `expires`). |
-| `14` | `SetHeadCommit` | `collection_id, epoch, commit` | Creator advances `head_epoch` (strictly increasing) and sets non-zero `head_commit`. |
-| `15` | `TransferTicket` | `token_id, new_owner, holder_key, sealed, now` | Gift of a gated ticket: holder only; writes the receiver's 1,184-byte `holder_key` and non-empty `sealed` (current key wrapped to it); requires `now < expires` (bounded window); clears `ask`. Refuses house tickets, `shielded`, `frozen`. |
+| `13` | `SetHeadCommit` | `collection_id, epoch, commit` | Creator advances `head_epoch` (strictly increasing) and sets non-zero `head_commit`. |
+| `14` | `TransferTicket` | `token_id, new_owner, holder_key, sealed, now` | Gift of a gated ticket: holder only; writes the receiver's 1,184-byte `holder_key` and non-empty `sealed` (current key wrapped to it); requires `now < expires` (bounded window); clears `ask`. Refuses house tickets, `shielded`, `frozen`. |
 
 ### 4.2 `AuthorityOp` Variants (`0x02 || tag || fields`)
 

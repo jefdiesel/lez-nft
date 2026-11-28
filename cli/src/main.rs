@@ -38,7 +38,7 @@ use lez_nft_core::{
     OfferTarget, Payee, Term, TokenId, collection_address, collection_seed, compute_fee_split,
     config_address, config_seed, deed_address, deed_seed, derive_offer_id, house_ticket_token_id,
     linked_owner_tag, offer_address, offer_seed, offer_token_id, owner_tag, record_owner_tag,
-    serial_token_id, token_address, token_seed,
+    serial_token_id, ticket_index_seed, token_address, token_seed,
 };
 use sequencer_service_rpc::SequencerClient;
 use serde_json::{Value, json};
@@ -322,12 +322,21 @@ enum Command {
         ask: Option<u128>,
     },
 
-    /// Ticket holder: renew a gated ticket for `terms[term]` (pays term price with 2.5% fee split).
+    /// Ticket holder: offer the price of `terms[term]` for a renewal. The box office accepts
+    /// it like a first sale: the same transaction extends the ticket, hands over the newest key
+    /// and pays 97.5% to the collection payee and 2.5% to the treasury.
     Renew {
         #[arg(long, value_parser = parse_hex32)]
         token_id: [u8; 32],
         #[arg(long, default_value_t = 0)]
         term: u8,
+        /// Fresh public account to receive a refund if the offer is cancelled or expires.
+        #[arg(long)]
+        refund: Option<String>,
+        #[arg(long, default_value_t = 3_600_000)]
+        expires_in_ms: u64,
+        #[arg(long, default_value_t = 0)]
+        nonce: u64,
         #[arg(long, default_value = "private", help = FROM_HELP)]
         from: String,
     },
@@ -1091,7 +1100,8 @@ impl Client {
                             } => {
                                 match target {
                                     OfferTarget::Collection { .. } => token(&offer_token_id(&offer_id)),
-                                    OfferTarget::Token { token_id } => token(&token_id),
+                                    OfferTarget::Token { token_id }
+                                    | OfferTarget::Renewal { token_id, .. } => token(&token_id),
                                 };
                             }
                             _ => {}
@@ -1887,6 +1897,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 OfferTarget::Token { token_id } => {
                     mentions.push(client.pda_mention(token_seed(token_id)));
                 }
+                OfferTarget::Renewal { .. } => unreachable!("make-offer never builds a renewal"),
             }
             if price > 0 {
                 mentions.push(buyer_id.balance());
@@ -1990,9 +2001,19 @@ async fn run(cli: Cli) -> Result<Value> {
                     let tid = offer_token_id(&offer_id);
                     mentions.push(client.pda_mention(collection_seed(collection_id)));
                     mentions.push(client.pda_mention(token_seed(&tid)));
+                    let coll = client
+                        .collection(collection_id)
+                        .await?
+                        .ok_or_else(|| anyhow!("no collection {}", hex::encode(collection_id)))?;
+                    mentions.push(client.pda_mention(ticket_index_seed(collection_id, coll.minted + 1)));
                     tid
                 }
                 OfferTarget::Token { token_id } => {
+                    mentions.push(client.pda_mention(token_seed(token_id)));
+                    *token_id
+                }
+                OfferTarget::Renewal { collection_id, token_id, .. } => {
+                    mentions.push(client.pda_mention(collection_seed(collection_id)));
                     mentions.push(client.pda_mention(token_seed(token_id)));
                     *token_id
                 }
@@ -2073,6 +2094,9 @@ async fn run(cli: Cli) -> Result<Value> {
         Command::Renew {
             token_id,
             term,
+            refund,
+            expires_in_ms,
+            nonce,
             from,
         } => {
             let mut client = Client::open(&cli.rpc, program, true).await?;
@@ -2088,92 +2112,55 @@ async fn run(cli: Cli) -> Result<Value> {
                 .collection(&collection_id)
                 .await?
                 .ok_or_else(|| anyhow!("no collection {}", hex::encode(collection_id)))?;
-            let term_spec = coll
+            let price = coll
                 .terms
                 .get(usize::from(term))
-                .ok_or_else(|| anyhow!("invalid term index {term}"))?;
-            let (treasury, fee_bps) = if term_spec.price > 0 {
-                let cfg = client
-                    .config()
-                    .await?
-                    .ok_or_else(|| anyhow!("program config is not initialized"))?;
-                (Some(cfg.treasury), cfg.fee_bps)
-            } else {
-                (None, DEFAULT_FEE_BPS)
+                .ok_or_else(|| anyhow!("invalid term index {term}"))?
+                .price;
+            let refund = match refund {
+                Some(r) => parse_account(&r)?,
+                None => client.signer("public").await?,
             };
+            let expires_at = now_ms()
+                .checked_add(expires_in_ms)
+                .ok_or_else(|| anyhow!("offer expiry overflows u64"))?;
+            let target = OfferTarget::Renewal { collection_id, token_id, term_index: term };
+            let holder_key = record.holder_key.clone();
+            let offer_id = derive_offer_id(&target, &holder_key, &refund, nonce);
             let signer_id = client.signer_identity(signer);
             let mut mentions = vec![
                 signer_id.clone().select_program_actor_state(program),
+                client.pda_mention(offer_seed(&offer_id)),
                 client.pda_mention(collection_seed(&collection_id)),
                 client.pda_mention(token_seed(&token_id)),
             ];
-            let mut payee_opening = None;
-            let mut async_delivery = AsyncDelivery::default();
-            if term_spec.price > 0 {
-                mentions.push(client.pda_mention(config_seed()));
+            if price > 0 {
                 mentions.push(signer_id.balance());
-                let (fee, _) = compute_fee_split(term_spec.price, fee_bps);
-                if fee > 0 {
-                    if let Some(treasury_acct) = treasury {
-                        if treasury_acct != signer {
-                            mentions.push(
-                                AccountIdentity::PublicNoSign(treasury_acct)
-                                    .balance()
-                                    .without_authorization(),
-                            );
-                        }
-                    }
-                }
-                match &coll.payee {
-                    Some(Payee::Public(payee)) => {
-                        if *payee != signer && Some(*payee) != treasury {
-                            mentions.push(
-                                AccountIdentity::PublicNoSign(*payee)
-                                    .balance()
-                                    .without_authorization(),
-                            );
-                        }
-                    }
-                    Some(Payee::Private { npk, vpk }) => {
-                        let opening = random32();
-                        payee_opening = Some(opening);
-                        let vpk = ViewingPublicKey::from_bytes(vpk.clone())
-                            .map_err(|e| anyhow!("collection payee vpk does not decode: {e:?}"))?;
-                        let dest = AccountMention {
-                            address_openings: BTreeSet::from([opening]),
-                            ..AccountIdentity::PrivateForeign {
-                                npk: NullifierPublicKey(*npk),
-                                vpk,
-                                kind: PrivateAccountKind::Regular,
-                            }
-                            .balance()
-                        };
-                        let (_, mut delivery) = if client.is_private(signer) {
-                            client.wallet.seal_destination(dest)?
-                        } else {
-                            client.wallet.async_destination(dest)?
-                        };
-                        delivery.promotions.listed_only = true;
-                        async_delivery = delivery;
-                    }
-                    None => {}
-                }
+                mentions.push(
+                    AccountIdentity::PublicPda { program, seed: offer_seed(&offer_id) }
+                        .balance()
+                        .without_authorization(),
+                );
             }
-            let instruction = Instruction::Renew {
-                token_id,
-                collection_id,
-                term_index: term,
-                price: term_spec.price,
-                payee: coll.payee,
-                payee_opening,
-                treasury,
-                fee_bps,
-                now: now_ms(),
+            let instruction = Instruction::MakeOffer {
+                target,
+                price,
+                owner: None,
+                holder_key,
+                refund,
+                expires_at,
+                nonce,
             };
             let (tx, block) = client
-                .send_message(mentions, &[], async_delivery, &instruction)
+                .send_message(mentions, &[], AsyncDelivery::default(), &instruction)
                 .await?;
-            Ok(json!({ "token_id": hex::encode(token_id), "tx": tx, "block": block }))
+            Ok(json!({
+                "offer_id": hex::encode(offer_id),
+                "token_id": hex::encode(token_id),
+                "expires_at": expires_at,
+                "tx": tx,
+                "block": block,
+            }))
         }
 
         Command::SetHeadCommit {

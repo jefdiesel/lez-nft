@@ -9,12 +9,14 @@
 //!    accept moves the ticket, the holder key and the key wrap, and pays out.
 //! 3. Expiry blocks new content: past `expires` the ticket cannot move, and the next
 //!    publish leaves it out of the ring, so its key cannot open the new epoch.
-//! 4. Renewal reopens it: a renewal extends `expires`, the next publish puts the ticket
-//!    back in the ring, and the newest key opens the epoch published while it was lapsed.
+//! 4. Renewal reopens it at once: the holder offers the renewal price, the box office
+//!    accepts, and that one transaction extends `expires` and writes the newest key (which
+//!    opens the epoch published while the ticket was lapsed) into `sealed`.
 //!
-//! Steps 3 and 4 are publisher behaviour on top of chain state: the "publisher" here reads
-//! each ticket's `expires` and `holder_key` from the engine, advances the epoch key chain
-//! (`epoch_key_at`) and commits it with `SetHeadCommit`, as `lns publish` does.
+//! The "publisher" here lists tickets from chain state only, as `lns publish` does: the
+//! collection's `minted`, each serial's `TicketIndex`, each ticket's `holder_key` and
+//! `expires`, plus the house ticket; it advances the epoch key chain (`epoch_key_at`) and
+//! commits it with `SetHeadCommit`.
 //!
 //! The key wrap here is a stand-in (an XOR pad over the public holder key, so NOT secret):
 //! it checks who gets which key when. The real wrap (ML-KEM-768 + AES-256-GCM, `sealed` and
@@ -216,10 +218,22 @@ fn owner_epoch_key(epoch: u32) -> [u8; 32] {
 
 /// One publish: wraps `K(epoch)` to every ticket that is live at `now` and commits the head.
 /// Returns the ring (token id -> wrap).
-fn publish(run: &mut Run, creator: &mut Who, tickets: &[nft::TokenId], epoch: u32, now: u64) -> BTreeMap<nft::TokenId, Vec<u8>> {
+fn chain_tickets(run: &Run) -> Vec<nft::TokenId> {
+    let mut tickets = vec![nft::house_ticket_token_id(&COLLECTION)];
+    for serial in 1..=run.collection().minted {
+        let index: nft::TicketIndex = run
+            .decode(nft::ticket_index_address(&run.nft, &COLLECTION, serial))
+            .expect("every sold serial has a ticket index");
+        assert_eq!((index.collection_id, index.serial), (COLLECTION, serial));
+        tickets.push(index.token_id);
+    }
+    tickets
+}
+
+fn publish(run: &mut Run, creator: &mut Who, epoch: u32, now: u64) -> BTreeMap<nft::TokenId, Vec<u8>> {
     let key = owner_epoch_key(epoch);
     let mut ring = BTreeMap::new();
-    for token_id in tickets {
+    for token_id in &chain_tickets(run) {
         let ticket = run.token(token_id).expect("a ticket");
         if now < ticket.expires {
             ring.insert(*token_id, wrap(&key, epoch, &ticket.holder_key, token_id));
@@ -349,8 +363,7 @@ fn main() {
     let house = run.token(&house_id).expect("the house ticket");
     assert!(nft::is_house_ticket(&house));
     assert_eq!(house.expires, u64::MAX);
-    let mut tickets = vec![house_id];
-    let ring = publish(&mut run, &mut creator, &tickets, 1, t);
+    let ring = publish(&mut run, &mut creator, 1, t);
     let (box_epoch, box_key) = holder_head_key(&run, &ring, &house_id, &house_key);
     assert_eq!((box_epoch, box_key), (1, owner_epoch_key(1)), "the box office learns K1 from the ring, not the seed");
 
@@ -392,6 +405,7 @@ fn main() {
     assert!(run.offer(&offer_a).is_some());
     let alice_ticket = nft::offer_token_id(&offer_a);
     run.seeds.push((nft_program, nft::token_seed(&alice_ticket)));
+    run.seeds.push((nft_program, nft::ticket_index_seed(&COLLECTION, 1)));
 
     t += MINUTE;
     let accept = |offer_id, target: &OfferTarget, sealed: Vec<u8>, pay_to, fee_bps, now| Instruction::AcceptOffer {
@@ -410,6 +424,7 @@ fn main() {
         config,
         collection,
         run.token_actor(&alice_ticket),
+        run.actor(nft::ticket_index_address(&nft_program, &COLLECTION, 1)),
     ]);
     let alice_wrap = wrap(&box_key, box_epoch, &alice_key, &alice_ticket);
     run.refuse(
@@ -426,6 +441,16 @@ fn main() {
         &mut bob,
         accept(offer_a, &target, alice_wrap.clone(), payee, FEE_BPS, t),
         accept_actors.clone(),
+        t,
+    );
+    let mut stray_actors = accept_actors.clone();
+    stray_actors.push(Actor::native_balance(carol_refund));
+    run.refuse(
+        "first-sale money cannot go anywhere but the collection's payee",
+        "pay_to is not the collection's payee",
+        &mut creator,
+        accept(offer_a, &target, alice_wrap.clone(), carol_refund, FEE_BPS, t),
+        stray_actors,
         t,
     );
     run.refuse(
@@ -455,6 +480,7 @@ fn main() {
     assert_eq!(ticket.collection, Some((COLLECTION, 1)));
     assert_eq!(ticket.expires, t + 30 * DAY);
     assert_eq!(run.collection().minted, 1);
+    assert_eq!(chain_tickets(&run), vec![house_id, alice_ticket], "the publisher finds the ticket from chain state");
     let (_, alice_k) = assert_handover(&run, &alice_ticket, &alice_key);
     assert_eq!(alice_k, owner_epoch_key(1), "alice reads epoch 1 at once, before any publish");
     run.refuse(
@@ -465,7 +491,6 @@ fn main() {
         accept_actors,
         t,
     );
-    tickets.push(alice_ticket);
     println!("ok   first sale: escrow -> ticket + key + 97.5/2.5 split in one transaction");
 
     // ── 2. Resale with key handover.
@@ -539,7 +564,7 @@ fn main() {
     );
     // The next publish cuts alice off: the ring wraps to bob's key, and her K1 cannot open K2.
     t += MINUTE;
-    let ring = publish(&mut run, &mut creator, &tickets, 2, t);
+    let ring = publish(&mut run, &mut creator, 2, t);
     let entry = ring.get(&alice_ticket).expect("bob's ticket is live");
     assert_eq!(open(entry, &bob_key, &alice_ticket), (2, owner_epoch_key(2)), "bob opens epoch 2");
     assert_ne!(open(entry, &alice_key, &alice_ticket).1, owner_epoch_key(2), "alice's old key does not open the new wrap");
@@ -607,7 +632,7 @@ fn main() {
     assert_eq!(run.balance(carol_refund), refund_before + RESALE, "the full price comes back, no fee");
     assert!(run.offer(&offer_c).is_none());
     t = late;
-    let ring = publish(&mut run, &mut creator, &tickets, 3, t);
+    let ring = publish(&mut run, &mut creator, 3, t);
     assert!(!ring.contains_key(&alice_ticket), "the lapsed ticket gets no ring entry");
     assert!(ring.contains_key(&house_id), "the house ticket never lapses");
     let (bob_epoch, bob_k) = holder_head_key(&run, &ring, &alice_ticket, &bob_key);
@@ -615,76 +640,103 @@ fn main() {
     assert_eq!(nft::epoch_key_at(&bob_k, bob_epoch, 3), None, "content published after expiry stays locked");
     println!("ok   expiry: no moves, no ring entry, the new epoch stays locked");
 
-    // ── 4. Renewal reopens it.
+    // ── 4. Renewal reopens it at once (the box office hands over the newest key in the renewal).
     t += MINUTE;
-    let renew = |term_index, price, now| Instruction::Renew {
-        token_id: alice_ticket,
-        collection_id: COLLECTION,
-        term_index,
-        price,
-        payee: Some(Payee::Public(payee)),
-        payee_opening: None,
-        treasury: Some(treasury),
-        fee_bps: FEE_BPS,
-        now,
-    };
-    let renew_actors = vec![
-        Actor::native_balance(bob_id),
+    let renewal = OfferTarget::Renewal { collection_id: COLLECTION, token_id: alice_ticket, term_index: 1 };
+    let offer_r = nft::derive_offer_id(&renewal, &bob_key, &bob_refund, 11);
+    run.seeds.push((nft_program, nft::offer_seed(&offer_r)));
+    let mut offer_actors = run.offer_actors(&offer_r).to_vec();
+    offer_actors.extend([Actor::native_balance(bob_id), collection, run.token_actor(&alice_ticket)]);
+    run.refuse(
+        "a renewal offer below the term price is refused",
+        "offer price is below term price",
+        &mut bob,
+        make_offer(&renewal, PRICE_30D, &bob_key, bob_refund, 11, t + 60 * MINUTE),
+        offer_actors.clone(),
+        t,
+    );
+    let stale = nft::derive_offer_id(&renewal, &alice_key, &bob_refund, 11);
+    run.seeds.push((nft_program, nft::offer_seed(&stale)));
+    let mut stale_actors = run.offer_actors(&stale).to_vec();
+    stale_actors.extend([Actor::native_balance(bob_id), collection, run.token_actor(&alice_ticket)]);
+    run.refuse(
+        "a renewal offer must name the ticket's current holder key",
+        "the ticket's holder key changed since the renewal offer",
+        &mut bob,
+        make_offer(&renewal, PRICE_1Y, &alice_key, bob_refund, 11, t + 60 * MINUTE),
+        stale_actors,
+        t,
+    );
+    run.send(
+        "bob offers the 1-year price to renew the lapsed ticket",
+        &mut bob,
+        make_offer(&renewal, PRICE_1Y, &bob_key, bob_refund, 11, t + 60 * MINUTE),
+        offer_actors,
+        t,
+    );
+    t += MINUTE;
+    // The box office holds the newest key (epoch 3, from its house ticket's ring entry).
+    let (box_epoch, box_key) = holder_head_key(&run, &ring, &house_id, &house_key);
+    assert_eq!(box_epoch, 3);
+    let renew_wrap = wrap(&box_key, box_epoch, &bob_key, &alice_ticket);
+    let mut accept_actors = run.offer_actors(&offer_r).to_vec();
+    accept_actors.extend([
         Actor::native_balance(payee),
         Actor::native_balance(treasury),
         config,
         collection,
         run.token_actor(&alice_ticket),
-    ];
+    ]);
+    let mut stray_actors = accept_actors.clone();
+    stray_actors.push(Actor::native_balance(bob_id));
     run.refuse(
-        "a renewal at the wrong price is refused",
-        "renewal price does not match term",
-        &mut bob,
-        renew(1, PRICE_30D, t),
-        renew_actors.clone(),
+        "renewal money cannot go anywhere but the collection's payee",
+        "pay_to is not the collection's payee",
+        &mut creator,
+        accept(offer_r, &renewal, renew_wrap.clone(), bob_id, FEE_BPS, t),
+        stray_actors,
         t,
     );
     run.refuse(
-        "only the holder renews",
-        "signer does not own this token",
+        "only the box office accepts a renewal",
+        "only collection creator can accept renewal offers",
         &mut alice,
-        Instruction::Renew {
-            token_id: alice_ticket,
-            collection_id: COLLECTION,
-            term_index: 1,
-            price: PRICE_1Y,
-            payee: Some(Payee::Public(payee)),
-            payee_opening: None,
-            treasury: Some(treasury),
-            fee_bps: FEE_BPS,
-            now: t,
-        },
-        vec![
-            Actor::native_balance(alice_id),
-            Actor::native_balance(payee),
-            Actor::native_balance(treasury),
-            config,
-            collection,
-            run.token_actor(&alice_ticket),
-        ],
+        accept(offer_r, &renewal, renew_wrap.clone(), payee, FEE_BPS, t),
+        accept_actors.clone(),
+        t,
+    );
+    run.refuse(
+        "no renewal without the key handover",
+        "requires a sealed key handover",
+        &mut creator,
+        accept(offer_r, &renewal, Vec::new(), payee, FEE_BPS, t),
+        accept_actors.clone(),
         t,
     );
     let (payee_before, treasury_before) = (run.balance(payee), run.balance(treasury));
-    run.send("bob renews the lapsed ticket for a year", &mut bob, renew(1, PRICE_1Y, t), renew_actors, t);
+    run.send(
+        "the box office accepts: one transaction extends the ticket, hands over the newest key and pays out",
+        &mut creator,
+        accept(offer_r, &renewal, renew_wrap, payee, FEE_BPS, t),
+        accept_actors,
+        t,
+    );
     let fee = PRICE_1Y.div_ceil(40);
     assert_eq!(run.balance(treasury), treasury_before + fee);
     assert_eq!(run.balance(payee), payee_before + PRICE_1Y - fee);
+    assert_eq!(run.balance(nft::offer_address(&nft_program, &offer_r)), 0);
+    assert!(run.offer(&offer_r).is_none());
     assert_eq!(run.token(&alice_ticket).expect("a ticket").expires, t + 365 * DAY, "a lapsed renewal counts from now");
+    // No publish in between: bob opens the epoch published while he was lapsed right away.
+    let (bob_epoch, bob_k) = assert_handover(&run, &alice_ticket, &bob_key);
+    assert_eq!((bob_epoch, bob_k), (3, owner_epoch_key(3)), "the renewal itself carries the newest key");
+    assert_eq!(nft::epoch_key_at(&bob_k, 3, 1), Some(owner_epoch_key(1)));
+    assert_eq!(nft::epoch_key_at(&alice_k, 1, 3), None, "the seller who was cut off still cannot");
     t += MINUTE;
-    let ring = publish(&mut run, &mut creator, &tickets, 4, t);
+    let ring = publish(&mut run, &mut creator, 4, t);
     let (bob_epoch, bob_k) = holder_head_key(&run, &ring, &alice_ticket, &bob_key);
-    assert_eq!((bob_epoch, bob_k), (4, owner_epoch_key(4)), "the renewed ticket is back in the ring");
-    assert_eq!(nft::head_commit(&bob_k), run.collection().head_commit);
-    assert_eq!(nft::epoch_key_at(&bob_k, 4, 3), Some(owner_epoch_key(3)), "the lapsed epoch reopens");
-    assert_eq!(nft::epoch_key_at(&bob_k, 4, 1), Some(owner_epoch_key(1)));
-    // The seller who was cut off still cannot read anything new.
-    assert_eq!(nft::epoch_key_at(&alice_k, 1, 3), None);
-    println!("ok   renewal: the next publish reopens everything, including what was published while lapsed");
+    assert_eq!((bob_epoch, bob_k), (4, owner_epoch_key(4)), "and the next publish keeps him in the ring");
+    println!("ok   renewal: the renewal transaction reopens everything, including what was published while lapsed");
 
     // ── 5. A gift moves the holder key and the key wrap too (TransferTicket).
     t += MINUTE;
