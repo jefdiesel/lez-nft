@@ -54,3 +54,20 @@ lez-nft burn --token-id <TOKEN_ID_HEX>
 lez-nft transfer --token-id <TOKEN_ID_HEX> --to <RECIPIENT> \
   --registry-actor <SETTINGS_PDA> --registry-actor <PAGE_PDA> --registry-actor <MARKET_BUCKET_PDA>
 ```
+
+## LEZ version
+
+The LEZ release this repo builds against is `build` in `lez-versions.json` (the same table as
+logos-names' `networks/lez-versions.json`). Every LEZ git tag in a `Cargo.toml` follows it:
+
+```
+node scripts/lez-version.mjs use 0.4.1
+```
+
+then `cargo update -w` and rebuild. `node scripts/lez-version.mjs check` fails on a stray tag.
+`cli/build.rs` sets `cfg(lez_signs_zone)` for versions whose signatures cover the zone (v0.4.1
+on). The guest image id changes with every LEZ tag (the ELF embeds the LEZ checkout path and
+crate hashes), so re-pin it after a switch.
+
+Zone (v0.4.1 on): the wallet signs for the sequencer's `getZoneId`. `LEZ_NFT_ZONE_ID` pins one;
+it is checked against the sequencer's and a mismatch is refused before anything is signed.

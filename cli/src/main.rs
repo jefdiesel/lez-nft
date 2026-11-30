@@ -1,4 +1,4 @@
-//! `lez-nft`: command-line client for the LEZ NFT program (v3, LEZ v0.4.0).
+//! `lez-nft`: command-line client for the LEZ NFT program (v3; LEZ version: lez-versions.json `build`).
 //!
 //! Signing goes through the LEZ wallet at `LEE_WALLET_HOME_DIR` (default
 //! `~/.lee/wallet`). A command signed by a private account is proven on this
@@ -11,6 +11,8 @@
 //! Sealed (encrypted) tokens: the content key is wrapped for each reader with
 //! ML-KEM-768 to their private account's viewing key, the same KEM the wallet
 //! uses for notes. Content and image are AES-256-GCM under that key.
+
+mod zone;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -1019,15 +1021,25 @@ fn content_value(bytes: &[u8]) -> Value {
 
 fn overrides(rpc: &str) -> Result<WalletConfigOverrides> {
     let sequencer_addr = rpc.parse().map_err(|_| anyhow!("{rpc} is not a URL"))?;
-    Ok(WalletConfigOverrides {
+    #[allow(unused_mut)]
+    let mut overrides = WalletConfigOverrides {
         sequencer: Some(SequencerConnectionData {
             sequencer_addr,
             basic_auth: None,
         }),
         seq_tx_poll_max_blocks: Some(60),
         ..Default::default()
-    })
+    };
+    // The zone main() checked against the sequencer (LEZ_NFT_ZONE_ID); unpinned, the wallet asks.
+    #[cfg(lez_signs_zone)]
+    if let Some(zone) = CHECKED_ZONE.get().copied().flatten() {
+        overrides.zone_id = Some(Some(sequencer_service_protocol::ZoneId(zone)));
+    }
+    Ok(overrides)
 }
+
+/// The pinned zone, checked once against the sequencer as `lez-nft` starts.
+static CHECKED_ZONE: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
 
 // ---------------------------------------------------------------- commands
 
@@ -1757,6 +1769,15 @@ async fn main() {
     use_bundled_prover();
     let cli = Cli::parse();
     JSON.store(cli.json, Ordering::Relaxed);
+    match zone::checked(&cli.rpc).await {
+        Ok(zone) => {
+            let _ = CHECKED_ZONE.set(zone);
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            std::process::exit(1);
+        }
+    }
     if let Command::Wallet { args } = cli.command {
         let lock = lock_wallet();
         let result = match (overrides(&cli.rpc), lock) {
