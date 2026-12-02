@@ -51,11 +51,12 @@ use wallet::{
     utils::{fetch_config_path, fetch_persistent_storage_path, read_password},
 };
 
-/// Program v3 placeholder (set `LEZ_NFT_PROGRAM` or `--program` after deploying v3 on LEZ v0.4.0).
-const PROGRAM_ID: &str = "9W9huNeAds11pdGpMijrdhTkSQ8upNudRnrZJbNNWfoW";
+/// Deployed `lez_nft` v3 program on the official LEZ v0.4.1 testnet (`https://testnet.lez.logos.co`).
+/// Override via `LEZ_NFT_PROGRAM` or `--program`.
+const PROGRAM_ID: &str = "7vU4ESwYdZC7TjBV6gmyP9TfLZHYm9qRLce5JcfRx3po";
 /// First block to scan for v3 deployments (override via `LEZ_NFT_DEPLOY_BLOCK`).
 const DEPLOY_BLOCK: u64 = 1;
-const DEFAULT_RPC: &str = "https://testnet.lez.logos.co";
+const DEFAULT_RPC: &str = zone::DEFAULT_RPC;
 const RECEIVE_PREFIX_V3: &str = "lez-nft-recv3:";
 const NONCE_LEN: usize = 12;
 const CHECKSUM_LEN: usize = 4;
@@ -79,6 +80,10 @@ struct Cli {
     /// Sequencer RPC URL.
     #[arg(long, env = "LEZ_NFT_RPC", default_value = DEFAULT_RPC, global = true)]
     rpc: String,
+
+    /// Pin the zone ID (64 hex chars; defaults to the official testnet zone for the default RPC).
+    #[arg(long, env = "LEZ_NFT_ZONE_ID", global = true)]
+    zone: Option<String>,
 
     /// Print the result as one JSON object on stdout.
     #[arg(long, global = true)]
@@ -1030,7 +1035,7 @@ fn overrides(rpc: &str) -> Result<WalletConfigOverrides> {
         seq_tx_poll_max_blocks: Some(60),
         ..Default::default()
     };
-    // The zone main() checked against the sequencer (LEZ_NFT_ZONE_ID); unpinned, the wallet asks.
+    // The zone main() checked against the sequencer (default testnet pin, or --zone / LEZ_NFT_ZONE_ID); unpinned, the wallet asks.
     #[cfg(lez_signs_zone)]
     if let Some(zone) = CHECKED_ZONE.get().copied().flatten() {
         overrides.zone_id = Some(Some(sequencer_service_protocol::ZoneId(zone)));
@@ -1769,7 +1774,7 @@ async fn main() {
     use_bundled_prover();
     let cli = Cli::parse();
     JSON.store(cli.json, Ordering::Relaxed);
-    match zone::checked(&cli.rpc).await {
+    match zone::checked(&cli.rpc, cli.zone.as_deref()).await {
         Ok(zone) => {
             let _ = CHECKED_ZONE.set(zone);
         }
@@ -1933,5 +1938,31 @@ mod tests {
         let damaged: String = chars.into_iter().collect();
         assert!(parse_recipient(&damaged).is_err());
         assert!(parse_recipient(&code[..code.len() - 3]).is_err());
+    }
+
+    #[test]
+    fn default_program_rpc_and_zone_match_official_testnet() {
+        assert_eq!(PROGRAM_ID, "7vU4ESwYdZC7TjBV6gmyP9TfLZHYm9qRLce5JcfRx3po");
+        assert!(PROGRAM_ID.parse::<AccountId>().is_ok());
+        assert_eq!(DEFAULT_RPC, "https://testnet.lez.logos.co");
+        assert_eq!(
+            zone::DEFAULT_ZONE_ID,
+            "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb"
+        );
+        assert_eq!(zone::ZONE_ENV, "LEZ_NFT_ZONE_ID");
+        let parsed = Cli::try_parse_from([
+            "lez-nft",
+            "--program",
+            PROGRAM_ID,
+            "--rpc",
+            "http://127.0.0.1:3040",
+            "--zone",
+            zone::DEFAULT_ZONE_ID,
+            "portfolio",
+        ])
+        .expect("overrides parse");
+        assert_eq!(parsed.program.to_string(), PROGRAM_ID);
+        assert_eq!(parsed.rpc, "http://127.0.0.1:3040");
+        assert_eq!(parsed.zone.as_deref(), Some(zone::DEFAULT_ZONE_ID));
     }
 }

@@ -1,6 +1,6 @@
-# `lez_nft` v3 — Standalone LEZ v0.4.0 NFT Program
+# `lez_nft` v3 — Standalone LEZ v0.4.1 NFT Program
 
-`lez_nft` v3 is a standalone non-fungible token and collection program for the **Logos Execution Zone (LEZ v0.4.0, RISC Zero 3.1.0)**. It combines:
+`lez_nft` v3 is a standalone non-fungible token and collection program for the **Logos Execution Zone (LEZ v0.4.1, RISC Zero 3.1.0)**. It combines:
 
 - **PDA-per-token storage** — one account can hold unlimited NFTs without per-account binding limits.
 - **Unlinkable `OwnerTag` ownership** — public token records never name a private holder in the clear.
@@ -18,7 +18,7 @@ See [SPEC.md](SPEC.md) for the complete protocol, PDA derivations, actor flows, 
 | `lez_nft_core` | `core/` | Pure actor handler (`handle`), state & wire types, PDA helpers, unit tests, and Borsh vectors |
 | `lez_nft_methods` | `methods/` | `risc0-build` wrapper embedding the compiled guest ELF & image ID |
 | `lez_nft_guest` | `methods/guest/` | Thin RISC Zero guest (`lee_core::actor_entrypoint!(lez_nft_core::handle)`) |
-| `lez_nft_cli` | `cli/` | `lez-nft` CLI built on the LEZ v0.4.0 `wallet` crate |
+| `lez_nft_cli` | `cli/` | `lez-nft` CLI built on the LEZ v0.4.1 `wallet` crate |
 
 ## Quick start (once compiled)
 
@@ -69,5 +69,16 @@ then `cargo update -w` and rebuild. `node scripts/lez-version.mjs check` fails o
 on). The guest image id changes with every LEZ tag (the ELF embeds the LEZ checkout path and
 crate hashes), so re-pin it after a switch.
 
-Zone (v0.4.1 on): the wallet signs for the sequencer's `getZoneId`. `LEZ_NFT_ZONE_ID` pins one;
-it is checked against the sequencer's and a mismatch is refused before anything is signed.
+## Official testnet defaults (LEZ v0.4.1)
+
+| Setting | Default | Override |
+|---|---|---|
+| RPC | `https://testnet.lez.logos.co` | `--rpc` / `LEZ_NFT_RPC` |
+| `lez_nft` v3 program | `7vU4ESwYdZC7TjBV6gmyP9TfLZHYm9qRLce5JcfRx3po` | `--program` / `LEZ_NFT_PROGRAM` |
+| Zone pin (for default RPC) | `52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb` | `--zone` / `LEZ_NFT_ZONE_ID` |
+
+Zone (v0.4.1 on): when targeting the default RPC (`https://testnet.lez.logos.co`), `lez-nft` pins
+zone `52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb` by default and verifies it
+against the sequencer's `getZoneId` (a mismatch is refused before anything is signed). Pass
+`--zone` or set `LEZ_NFT_ZONE_ID` to override the pin or pin a zone for another `--rpc`; another
+RPC with no explicit pin asks the sequencer's `getZoneId`.

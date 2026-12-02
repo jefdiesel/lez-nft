@@ -1,10 +1,19 @@
 //! The zone `lez-nft` signs for (LEZ v0.4.1 on: every signature covers it, PR #1168).
 //!
-//! Unpinned, the wallet asks the sequencer (`getZoneId`). `LEZ_NFT_ZONE_ID` pins one: it is
-//! checked against the sequencer's, and a mismatch is refused before anything is signed. A
-//! LEZ that signs no zone (v0.4.0, see lez-versions.json) ignores the pin.
+//! For [`DEFAULT_RPC`] (`https://testnet.lez.logos.co`), the zone defaults to [`DEFAULT_ZONE_ID`].
+//! `--zone` or `LEZ_NFT_ZONE_ID` overrides that pin or pins a zone for another `--rpc`; for
+//! another RPC with no explicit pin, the wallet asks the sequencer (`getZoneId`). Any pinned zone
+//! is checked against the sequencer's `getZoneId`, and a mismatch is refused before anything is
+//! signed. A LEZ that signs no zone (v0.4.0, see lez-versions.json) ignores the pin.
 
 use anyhow::{Result, bail};
+
+/// Default sequencer RPC URL (official LEZ v0.4.1 testnet).
+pub const DEFAULT_RPC: &str = "https://testnet.lez.logos.co";
+
+/// Pinned zone ID for [`DEFAULT_RPC`] (official LEZ v0.4.1 testnet).
+pub const DEFAULT_ZONE_ID: &str =
+    "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb";
 
 /// Pins the zone (64 hex characters).
 pub const ZONE_ENV: &str = "LEZ_NFT_ZONE_ID";
@@ -28,12 +37,20 @@ fn hex(zone: &[u8; 32]) -> String {
     zone.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Whether `rpc` points at [`DEFAULT_RPC`] (ignoring surrounding whitespace, trailing slashes,
+/// an explicit `:443`, and ASCII case).
+pub fn is_default_rpc(rpc: &str) -> bool {
+    let norm = rpc.trim().trim_end_matches('/');
+    let norm = norm.strip_suffix(":443").unwrap_or(norm);
+    norm.eq_ignore_ascii_case(DEFAULT_RPC.trim_end_matches('/'))
+}
+
 /// The zone to sign for from the pinned one and what the sequencer at `rpc` said: both must
 /// agree; one is enough; neither is an error.
 pub fn choose_zone(pinned: Option<[u8; 32]>, from_rpc: Result<[u8; 32], String>, rpc: &str) -> Result<[u8; 32]> {
     match (pinned, from_rpc) {
         (Some(pinned), Ok(served)) if pinned != served => bail!(
-            "the sequencer at {rpc} serves zone {}, but {ZONE_ENV} pins zone {}: wrong chain. Nothing was sent.",
+            "the sequencer at {rpc} serves zone {}, but lez-nft pins zone {} (override with --zone or {ZONE_ENV}): wrong chain. Nothing was sent.",
             hex(&served),
             hex(&pinned)
         ),
@@ -43,23 +60,29 @@ pub fn choose_zone(pinned: Option<[u8; 32]>, from_rpc: Result<[u8; 32], String>,
     }
 }
 
-/// The pin from `LEZ_NFT_ZONE_ID`, if set.
-pub fn pinned() -> Result<Option<[u8; 32]>> {
-    match std::env::var(ZONE_ENV).ok().filter(|text| !text.trim().is_empty()) {
-        None => Ok(None),
-        Some(text) => match hex32(&text) {
+/// The zone to pin for `rpc`: `explicit` (from `--zone` / `LEZ_NFT_ZONE_ID`) if non-empty,
+/// else [`DEFAULT_ZONE_ID`] when `rpc` is [`DEFAULT_RPC`], else `None`.
+pub fn resolve_pin(rpc: &str, explicit: Option<&str>) -> Result<Option<[u8; 32]>> {
+    if let Some(text) = explicit.map(str::trim).filter(|text| !text.is_empty()) {
+        return match hex32(text) {
             Some(zone) => Ok(Some(zone)),
-            None => bail!("{ZONE_ENV} isn't 64 hex characters"),
-        },
+            None => bail!("{ZONE_ENV} / --zone isn't 64 hex characters"),
+        };
     }
+    if is_default_rpc(rpc) {
+        return Ok(Some(
+            hex32(DEFAULT_ZONE_ID).expect("DEFAULT_ZONE_ID is 64 hex characters"),
+        ));
+    }
+    Ok(None)
 }
 
 /// The pinned zone, checked against the sequencer at `rpc` (unreachable: the pin is used).
 /// None when nothing is pinned or this LEZ signs no zone.
 #[cfg(lez_signs_zone)]
-pub async fn checked(rpc: &str) -> Result<Option<[u8; 32]>> {
+pub async fn checked(rpc: &str, explicit: Option<&str>) -> Result<Option<[u8; 32]>> {
     use sequencer_service_rpc::{RpcClient as _, SequencerClientBuilder};
-    let Some(pin) = pinned()? else { return Ok(None) };
+    let Some(pin) = resolve_pin(rpc, explicit)? else { return Ok(None) };
     let served = match SequencerClientBuilder::default().build(rpc) {
         Ok(client) => client.get_zone_id().await.map(|zone| zone.0).map_err(|error| error.to_string()),
         Err(error) => Err(error.to_string()),
@@ -68,8 +91,8 @@ pub async fn checked(rpc: &str) -> Result<Option<[u8; 32]>> {
 }
 
 #[cfg(not(lez_signs_zone))]
-pub async fn checked(_rpc: &str) -> Result<Option<[u8; 32]>> {
-    pinned().map(|_| None)
+pub async fn checked(rpc: &str, explicit: Option<&str>) -> Result<Option<[u8; 32]>> {
+    resolve_pin(rpc, explicit).map(|_| None)
 }
 
 #[cfg(test)]
@@ -94,6 +117,19 @@ mod tests {
         assert_eq!(hex32(&"a1".repeat(32)), Some(A));
         assert_eq!(hex32("12"), None);
         assert_eq!(hex32(&"zz".repeat(32)), None);
+    }
+
+    #[test]
+    fn default_rpc_pins_official_testnet_zone() {
+        let official = hex32(DEFAULT_ZONE_ID).expect("official zone decodes");
+        assert_eq!(resolve_pin(DEFAULT_RPC, None).unwrap(), Some(official));
+        assert_eq!(resolve_pin("https://testnet.lez.logos.co/", None).unwrap(), Some(official));
+        assert_eq!(resolve_pin("HTTPS://TESTNET.LEZ.LOGOS.CO:443/", Some("  ")).unwrap(), Some(official));
+        assert_eq!(resolve_pin("https://lez.nameswallet.app", None).unwrap(), None);
+        assert_eq!(resolve_pin("http://127.0.0.1:3040", None).unwrap(), None);
+        assert_eq!(resolve_pin(DEFAULT_RPC, Some(&"a1".repeat(32))).unwrap(), Some(A));
+        assert_eq!(resolve_pin("http://127.0.0.1:3040", Some(&"b2".repeat(32))).unwrap(), Some(B));
+        assert!(resolve_pin(DEFAULT_RPC, Some("not-hex")).is_err());
     }
 
     #[test]
